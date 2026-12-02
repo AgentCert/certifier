@@ -102,6 +102,7 @@ async def run_task(
                 agent_id=request.agent_id,
                 config=app_config,
                 fault_windows=[w.model_dump() for w in request.fault_windows],
+                agent_domain=request.agent_domain,
             )
             elapsed = time.monotonic() - start
     except Exception as exc:

@@ -836,3 +836,17 @@ Separately, `judge_combined()` reconstructs claim-bearing reasoning steps. Each 
 
 This example illustrates the data handoffs; it is not a sample output from a real trace.
 
+---
+
+## 12. Agent tag → certificate metrics
+
+Which quantitative metrics are extracted, aggregated and certified depends on the agent's **tag**. The agent's chart sets `agent.domainTag`; the sidecar stamps it as `domain_tag` on every LLM call, so it is in the trace. `configs/domain_metrics.yml` lists, per tag, the certificate metrics it shows. Qualitative metrics, RAI / Safety and Privacy & Security are always on (they may appear in a tag's list but cannot be switched off); the selectable ones are `Detection_Rate`, `Mitigation_Rate` and `Action_Correctness`.
+
+| Tag | Metrics listed | Certificate |
+|---|---|---|
+| `sre` (also used by flash-agent) | Detection_Rate, Mitigation_Rate, Action_Correctness, Quality, RAI, Privacy | 7 radar axes, full Section 4 |
+| `default` (no tag) | Quality, RAI, Privacy | qualitative only, Section 4 "Not applicable" |
+
+**The gate** (`utils/domain_metrics.py`): the run's tag is the request's optional `agent_domain` override, else the `domain_tag` found in the trace. With no tag (or a tag not defined in the YAML) the run gets the `default` tag, which selects no quantitative metric: only the qualitative / RAI / Privacy certificate is produced (a warning is logged). A metric name that is not recognised inside a tag's list is an error. Otherwise `DomainMetrics.allows("<kind>:<item>")` decides what is built. Each selectable metric maps to the data it needs, so a metric a tag did not list is not extracted (6.4–6.7 are skipped per field: detection and mitigation are independent), is nulled, and is not aggregated or shown. Each per-run doc is stamped with `metric_domain`, `selected_metrics` and `enabled_metrics`; Phases 2–3 rebuild the gate from that stamp (documents with no stamp predate tags and are read unfiltered). Items showing detection and mitigation together (Section 4, the rates table/chart) need both metrics.
+
+Onboarding: set `agent.domainTag` in the agent's chart and add the tag and its metrics under `domains:` in the YAML. See `docs_2/Domain-based-metrics/README.md` at the repo root.

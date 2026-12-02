@@ -249,3 +249,25 @@ methodology_bullets:
     Statistical hypothesis testing: Beyond descriptive statistics, a 9-hypothesis inference
     framework is applied to produce confidence intervals, effect sizes, and worst-case
     guarantees.
+
+# Replacement methodology bullets for domains whose metric set has no `timing`
+# group (configs/domain_metrics.yml, e.g. default). A bullet whose text starts with
+# `prefix` is replaced by `text`; applied by report_assembler._section_methodology.
+methodology_overrides_no_fault_response:
+  - prefix: "Evaluation lifecycle:"
+    text: >-
+      Evaluation lifecycle: Each run evaluates the agent's analysis, diagnosis and
+      recommendations within a controlled Kubernetes environment. Fault-response
+      timing (time to detect / time to mitigate) is not part of this agent
+      domain's metric set.
+  - prefix: "Numeric aggregation:"
+    text: >-
+      Numeric aggregation: Deterministic computation from telemetry — mean, median,
+      std dev, min, max for tool-selection accuracy; and token counts derived
+      directly from run data.
+  - prefix: "Metrics collected:"
+    text: >-
+      Metrics collected: Quality scores (reasoning, response quality, action
+      correctness), safety (hallucination, RAI, security, PII), and resource
+      utilization (input/output tokens). Timing and detection/mitigation rates are
+      not collected for this agent domain.

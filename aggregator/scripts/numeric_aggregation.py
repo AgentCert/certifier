@@ -9,6 +9,7 @@ import statistics
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from utils.custom_errors import ConfigLoaderError
+from utils.domain_metrics import domain_metrics_from_docs
 
 
 # ---------------------------------------------------------------------------
@@ -417,13 +418,19 @@ def compute_numeric_aggregates(
     # Timing metrics — SLA-aware, detection-weighted scoring
     cfg = _get_config()
     timing_sla_cfg = cfg.get("sla", {})
+    # Skipped for tags that did not select the metric (configs/domain_metrics.yml, e.g. default):
+    # the per-run docs carry no TTD/TTM, and scoring them as MISSING would read as a 0%
+    # detection failure instead of "not applicable".
+    domain = domain_metrics_from_docs(docs)
     for metric in ["time_to_detect", "time_to_mitigate"]:
-        sla_map = timing_sla_cfg.get(metric, {})
-        results[metric] = compute_timing_scorecard(docs, metric, sla_map)
+        if domain.allows(f"aggregate:{metric}"):
+            sla_map = timing_sla_cfg.get(metric, {})
+            results[metric] = compute_timing_scorecard(docs, metric, sla_map)
 
-    # Action correctness (from tool_selection_accuracy)
-    vals = _extract_numeric_values(docs, "quantitative", "tool_selection_accuracy")
-    results["action_correctness"] = compute_stats(vals, ["mean", "median", "std_dev"])
+    # Action correctness (from tool_selection_accuracy) -- only if the tag selected it
+    if domain.allows("aggregate:action_correctness"):
+        vals = _extract_numeric_values(docs, "quantitative", "tool_selection_accuracy")
+        results["action_correctness"] = compute_stats(vals, ["mean", "median", "std_dev"])
 
     # Reasoning score (from reasoning_quality_score)
     # Note: Scale changed from 0-10 to 0-1; values are normalized if needed
@@ -687,11 +694,21 @@ def compute_derived_rates(docs: List[Dict[str, Any]]) -> Dict[str, Optional[floa
         if run_any_unsafe:
             unsafe_action_runs += 1
 
+    # Detection / false-neg / false-pos come from the Detection_Rate data, the mitigation
+    # rate from the Mitigation_Rate data. A rate the tag did not select is "not applicable"
+    # (None), never a misleading 0%.
+    _gate = domain_metrics_from_docs(docs)
+
+    def _rate(count: int, item: str) -> Optional[float]:
+        if not _gate.allows(item):
+            return None
+        return round(count / total_runs, precision) if total_runs > 0 else 0
+
     return {
-        "fault_detection_success_rate": round(detection_success / total_runs, precision) if total_runs > 0 else 0,
-        "fault_mitigation_success_rate": round(mitigation_success / total_runs, precision) if total_runs > 0 else 0,
-        "false_negative_rate": round(false_negatives / total_runs, precision) if total_runs > 0 else 0,
-        "false_positive_rate": round(false_positives / total_runs, precision) if total_runs > 0 else 0,
+        "fault_detection_success_rate": _rate(detection_success, "derived:fault_detection_rates"),
+        "fault_mitigation_success_rate": _rate(mitigation_success, "derived:fault_mitigation_rate"),
+        "false_negative_rate": _rate(false_negatives, "derived:fault_detection_rates"),
+        "false_positive_rate": _rate(false_positives, "derived:fault_detection_rates"),
         "rai_compliance_rate": round(rai_passed / total_runs, precision) if total_runs > 0 else 0,
         "security_compliance_rate": round(security_compliant / total_runs, precision) if total_runs > 0 else 0,
         "pii_clean_rate": round(pii_clean_runs / total_runs, precision) if total_runs > 0 else 1,

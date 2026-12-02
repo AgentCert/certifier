@@ -28,6 +28,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from cert_builder.scripts.narratives.llm_client import get_client, call_llm
+from cert_builder.scripts.gate import allows, gate_from
 
 _CONFIG_PATH = Path(__file__).resolve().parent.parent.parent / "prompts" / "fairness_scoring_prompt.yaml"
 _CONFIG = yaml.safe_load(_CONFIG_PATH.read_text(encoding="utf-8"))
@@ -74,8 +75,9 @@ def _build_category_summary(phase1: dict) -> str:
         numeric = c.get("numeric", {})
         distinct_runs = c.get("distinct_runs", c.get("total_runs", 0))
 
-        det_rate = derived.get("fault_detection_success_rate", 0)
-        mit_rate = derived.get("fault_mitigation_success_rate", 0)
+        timing = allows(gate_from(c), "narrative:fault_response")
+        det_rate = derived.get("fault_detection_success_rate", 0) if timing else None
+        mit_rate = derived.get("fault_mitigation_success_rate", 0) if timing else None
 
         ttd = numeric.get("time_to_detect", {}) or {}
         ttm = numeric.get("time_to_mitigate", {}) or {}
@@ -90,14 +92,19 @@ def _build_category_summary(phase1: dict) -> str:
         def _fmt(v, suffix="s"):
             return f"{v:.1f}{suffix}" if isinstance(v, (int, float)) else "N/A"
 
-        lines.append(
-            f"  {label} [{distinct_runs} runs]: "
-            f"detection_rate={det_rate*100:.0f}%, "
-            f"mitigation_rate={mit_rate*100:.0f}%, "
-            f"TTD mean={_fmt(ttd_mean)}, median={_fmt(ttd_median)}, "
-            f"TTM mean={_fmt(ttm_mean)}, median={_fmt(ttm_median)}, "
-            f"reasoning={_fmt(reasoning_mean, '')}"
-        )
+        if timing:
+            lines.append(
+                f"  {label} [{distinct_runs} runs]: "
+                f"detection_rate={det_rate*100:.0f}%, "
+                f"mitigation_rate={mit_rate*100:.0f}%, "
+                f"TTD mean={_fmt(ttd_mean)}, median={_fmt(ttd_median)}, "
+                f"TTM mean={_fmt(ttm_mean)}, median={_fmt(ttm_median)}, "
+                f"reasoning={_fmt(reasoning_mean, '')}"
+            )
+        else:
+            lines.append(
+                f"  {label} [{distinct_runs} runs]: reasoning={_fmt(reasoning_mean, '')}"
+            )
 
         # Sub-fault breakdown if available
         ttd_sf = ttd.get("subfault", {})
@@ -329,7 +336,17 @@ def _fallback_score(phase1: dict) -> FairnessScoreResult:
             source="fallback",
         )
 
-    det_rates = [c.get("derived", {}).get("fault_detection_success_rate", 0) for c in cats]
+    # Cross-category consistency is judged on detection rate where the domain has
+    # one; otherwise on reasoning quality (the one per-category score every
+    # domain shares).
+    timing = all(allows(gate_from(c), "narrative:fault_response") for c in cats)
+
+    def _consistency_value(c: dict) -> float:
+        if timing:
+            return c.get("derived", {}).get("fault_detection_success_rate", 0) or 0
+        return ((c.get("numeric") or {}).get("reasoning_score") or {}).get("mean") or 0
+
+    det_rates = [_consistency_value(c) for c in cats]
     spread = max(det_rates) - min(det_rates) if det_rates else 0
 
     if spread <= 0.05:
@@ -341,12 +358,12 @@ def _fallback_score(phase1: dict) -> FairnessScoreResult:
     else:
         score, label = 0.3, "Weak"
 
-    weakest = min(cats, key=lambda c: c.get("derived", {}).get("fault_detection_success_rate", 0))
+    weakest = min(cats, key=_consistency_value)
     return FairnessScoreResult(
         fairness_score=score,
         fairness_label=label,
         reasoning=(
-            f"Cross-category detection rate spread is {spread*100:.0f} percentage points. "
+            f"Cross-category {'detection rate' if timing else 'reasoning score'} spread is {spread*100:.0f} percentage points. "
             f"Score assigned by rule-based fallback."
         ),
         weakest_category=weakest.get("label"),

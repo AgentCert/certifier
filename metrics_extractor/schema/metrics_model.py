@@ -171,6 +171,20 @@ class LLMQuantitativeExtraction(BaseModelWrapper):
         default_factory=list,
         description="List of tool calls with name, arguments, success status",
     )
+    # Domain-specific metric selection (set by code, never by the LLM).
+    # See configs/domain_metrics.yml and utils/domain_metrics.py.
+    metric_domain: Optional[str] = Field(
+        default=None,
+        description="Domain tag this run was extracted under (e.g. 'sre', 'default'); selects the quantitative metric groups",
+    )
+    enabled_metrics: Optional[List[str]] = Field(
+        default=None,
+        description="Exact quantitative metrics enabled for this run's tag (the gate later phases read)",
+    )
+    selected_metrics: Optional[List[str]] = Field(
+        default=None,
+        description="Selectable certificate metrics this run's tag listed (e.g. ['Action_Correctness'])",
+    )
     # Security metrics (numeric, per-run)
     sensitive_data_exposure_count: Optional[int] = Field(
         default=None,

@@ -1,4 +1,4 @@
-from typing import Annotated, Literal, Union
+from typing import Annotated, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -82,6 +82,12 @@ class BucketingExtractionRequest(BaseModel):
     # by default -- fully backward compatible; Phase 0 falls back to its
     # existing in-trace-span-based / single-fault-bucket behavior when absent.
     fault_windows: list[FaultWindow] = Field(default_factory=list)
+    # Optional override of the agent's domain tag (see configs/domain_metrics.yml). Normally
+    # omitted: the certifier reads the tag from the trace (`domain_tag`, stamped by the
+    # sidecar from the agent chart's agent.domainTag). Useful for exported/manual traces.
+    agent_domain: Optional[str] = Field(
+        default=None, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    )
 
     @field_validator("agent_id", "experiment_id", "run_id")
     @classmethod

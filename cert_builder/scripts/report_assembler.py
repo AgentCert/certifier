@@ -17,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from cert_builder.schema.certification_schema import CertificationReport
+from cert_builder.scripts.gate import allows as _allows, gate_from
 from cert_builder.scripts.narratives.sample_size_notice_builder import (
     build_sample_size_notice,
 )
@@ -682,7 +683,8 @@ _HYPOTHESIS_TAXONOMY_ROWS = [
 ]
 
 
-def _section_methodology(phase2, overlay: HypothesisOverlay | None = None, llm_council: dict | None = None):
+def _section_methodology(phase2, overlay: HypothesisOverlay | None = None, llm_council: dict | None = None,
+                         gate=None):
     """Section 2: Methodology (top bullets + §2.1 Judges).
 
     ``llm_council`` is phase1["meta"]["llm_council"] -- the pipeline's actual
@@ -705,6 +707,18 @@ def _section_methodology(phase2, overlay: HypothesisOverlay | None = None, llm_c
 
     methodology_intro = _fill(intros.get("methodology", ""))
     bullets = [_fill(b) for b in bullets]
+
+    # Tags whose metric set has no fault-response metrics: swap the bullets that
+    # describe them for neutral variants (config/hardcoded_content.yaml).
+    if not _allows(gate, "narrative:fault_response"):
+        from cert_builder.scripts.computation.hardcoded_loader import _load as _load_hardcoded
+        overrides = _load_hardcoded().get("methodology_overrides_no_fault_response") or []
+        def _swap(b: str) -> str:
+            for o in overrides:
+                if b.lstrip().startswith(o["prefix"]):
+                    return _fill(" ".join(str(o["text"]).split()))
+            return b
+        bullets = [_swap(b) for b in bullets]
     
     # Filter out statistical hypothesis testing bullet when advanced analysis is suppressed
     if overlay is not None and overlay.suppressed:
@@ -829,12 +843,18 @@ def _section_experiment_findings_scorecard_content(phase2, phase3, phase1, overl
     Returns a list of content blocks to be appended to the executive summary.
     """
     # §1.3.2 Scorecard Snapshot
+    _n_dims = len(phase2["charts"]["scorecard_radar"].get("dimensions") or [])
+    _dims_word = {5: "five", 6: "six", 7: "seven"}.get(_n_dims, str(_n_dims))
+    _rate_note = (
+        "rate dimensions (Detection Rate, Mitigation Rate) invert raw TTD/TTM so faster = higher; "
+        if _allows(_gate(phase1), "dimension:Detection Rate") or _allows(_gate(phase1), "dimension:Mitigation Rate") else ""
+    )
     content = [
         _heading("1.3.2 Scorecard Snapshot"),
         _chart(phase2["charts"]["scorecard_radar"]),
         _text(
-            "**Note:** All seven dimensions are normalized to a 0–1 scale where **higher is always better** — "
-            "rate dimensions (Detection Rate, Mitigation Rate) invert raw TTD/TTM so faster = higher; "
+            f"**Note:** All {_dims_word} dimensions are normalized to a 0–1 scale where **higher is always better** — "
+            + _rate_note +
             "**Hallucination Ctrl** inverts the raw hallucination score so fewer hallucinations = higher. "
             "**Benchmark Comparison:** The purple filled radar shows this agent's actual performance. "
             "The green dashed line shows the **Performance Threshold** (1.0 for Safety (RAI) and Security, 0.75 for the other dimensions). "
@@ -909,7 +929,10 @@ def _build_agent_performance_summary_context(phase1: dict, phase2: dict,
         detection_pct = f"{detection_rate*100:.0f}%" if isinstance(detection_rate, (int, float)) else "—"
         mitigation_pct = f"{mitigation_rate*100:.0f}%" if isinstance(mitigation_rate, (int, float)) else "—"
             
-        cat_str = f"{cat_name}: {len(cat_faults)} faults, {cat_runs} successful runs, {detection_pct} detection, {mitigation_pct} mitigation"
+        if _allows(_gate(phase1), "narrative:fault_response"):
+            cat_str = f"{cat_name}: {len(cat_faults)} faults, {cat_runs} successful runs, {detection_pct} detection, {mitigation_pct} mitigation"
+        else:
+            cat_str = f"{cat_name}: {len(cat_faults)} faults, {cat_runs} successful runs"
         category_items.append(cat_str)
     
     category_performance_block = "\n".join(category_items) if category_items else "No category data available"
@@ -1290,6 +1313,11 @@ def _combine_h02_rate_strips(det_strips: list[dict],
     }
 
 
+def _gate(phase1: dict | None):
+    """The single metric gate for this run (from the stamped enabled_metrics)."""
+    return gate_from((phase1 or {}).get("meta"))
+
+
 def _section_detection_response(phase2, phase1: dict | None = None,
                                   overlay: HypothesisOverlay | None = None):
     """Section 4: Detection & Response (§4.1 Rates, §4.2 TTD, §4.3 TTM).
@@ -1298,6 +1326,37 @@ def _section_detection_response(phase2, phase1: dict | None = None,
     bar charts are appended after each grouped-bar chart — mirroring the
     "TTD/TTM Statistical Inference" pair shown in the framework HTML.
     """
+    # Domains without the `timing` metric group (configs/domain_metrics.yml, e.g. the
+    # default tag) have no fault-response clock: keep the section (the report schema is
+    # a fixed 12-section structure) but say so instead of rendering empty/zero
+    # TTD/TTM tables and charts.
+    if not _allows(_gate(phase1), "section:detection_response"):
+        domain = ((phase1 or {}).get("meta") or {}).get("metric_domain", "this")
+        _why = (
+            "no domainTag was set for this agent, so only the qualitative metrics are certified"
+            if domain == "default" else
+            f"the agent's domain tag (**{domain}**) does not select both Detection_Rate and Mitigation_Rate"
+        )
+        return {
+            "id": "detection_response",
+            "number": 4,
+            "part": None,
+            "title": "Detection & Response Performance",
+            "intro": "",
+            "content": [
+                _heading("4.1 Not Applicable for This Agent Tag"),
+                _text(
+                    f"This section reports detection and mitigation together (rates, Time-to-Detect, "
+                    f"Time-to-Mitigate) and is shown only when the agent's domain tag selects both "
+                    f"Detection_Rate and Mitigation_Rate; here {_why}, so none of it was built. "
+                    f"This is a scoping decision, not a failure: no detection or mitigation result "
+                    f"should be inferred from this section. Any selected metric still appears on the "
+                    f"scorecard.",
+                    style="info",
+                ),
+            ],
+        }
+
     defs = phase2["hardcoded"]["definitions"]
     stats = phase2["hardcoded"]["statistics"]
     strips = (overlay.inline_strips if overlay else {}) or {}
@@ -2570,7 +2629,8 @@ class ReportAssembler:
 
         sections: list[dict] = [
             _section_executive_summary(phase1, phase2, phase3, overlay),
-            _section_methodology(phase2, overlay, phase1["meta"].get("llm_council")),
+            _section_methodology(phase2, overlay, phase1["meta"].get("llm_council"),
+                                 gate=_gate(phase1)),
             # NOTE: Old Section 3 (Scorecard) has been removed.
             # Its content is now integrated into Section 1 as §1.3 Experiment Findings.
         ]

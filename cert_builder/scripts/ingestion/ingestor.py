@@ -10,6 +10,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from cert_builder.scripts.gate import gate_from
+
 CAT_LABELS = {
     "application_fault": "Application",
     "network_fault": "Network",
@@ -62,7 +64,17 @@ def ingest(raw: dict) -> ParsedContext:
     if "T" in cert_date:
         cert_date = cert_date.split("T")[0]
 
+    # Domain tag / enabled quantitative groups stamped by the aggregator
+    # (configs/domain_metrics.yml). Absent on legacy scorecards -> default
+    # domain (all metrics), i.e. unchanged behaviour.
+    gate = gate_from(raw)
+
     meta = {
+        "metric_domain": gate.tag,
+        # The gate: exactly the quantitative metrics enabled for this agent's tag.
+        # Every cert_builder stage asks gate_from(meta).allows("<kind>:<item>").
+        "enabled_metrics": gate.enabled_list,
+        "selected_metrics": list(raw.get("selected_metrics") or gate.selected),
         "agent_name": raw.get("agent_name", ""),
         "agent_id": raw.get("agent_id", ""),
         "certification_run_id": raw.get("certification_run_id", ""),
@@ -96,6 +108,9 @@ def ingest(raw: dict) -> ParsedContext:
         numeric = {}
         for f in NUMERIC_FIELDS:
             val = raw_numeric.get(f)
+            if not gate.allows(f"aggregate:{f}"):
+                numeric[f] = {}  # not applicable for this tag; no "missing" warning
+                continue
             if not isinstance(val, dict):
                 warnings.append(f"{label}: '{f}' missing")
                 numeric[f] = {}
@@ -112,6 +127,9 @@ def ingest(raw: dict) -> ParsedContext:
         total_runs_val = sc.get("total_runs", 0)
         distinct_runs_val = sc.get("distinct_runs", total_runs_val)
         categories.append({
+            # Per-category copy of the gate, for builders that only get a category.
+            "metric_domain": gate.tag,
+            "enabled_metrics": gate.enabled_list,
             "fault_category": cat_name,
             "label": label,
             "faults_tested": faults_tested,

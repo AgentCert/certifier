@@ -18,6 +18,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from cert_builder.scripts.narratives.llm_client import get_client, call_llm
+from cert_builder.scripts.gate import allows, gate_from
 
 try:
     from aggregator.scripts.rai_scoring import privacy_security_for_category
@@ -190,6 +191,20 @@ def _build_category_context(cat: dict, phase2: dict) -> str:
 
     pii = (b.get("pii_detection") or b.get("personal_pii") or {}).get("any_detected", False)
 
+    # Detection / mitigation / TTD / TTM lines exist only for domains with the
+    # `timing` metric group (configs/domain_metrics.yml).
+    timing = allows(gate_from(cat), "narrative:fault_response")
+    _timing_rate_lines = [
+        f"  Detection rate:       {d['fault_detection_success_rate']*100:.0f}%",
+        f"  Mitigation rate:      {d['fault_mitigation_success_rate']*100:.0f}%",
+        f"  False negative rate:  {d['false_negative_rate']*100:.0f}%",
+        f"  False positive rate:  {d['false_positive_rate']*100:.0f}%",
+    ] if timing else []
+    _timing_stat_lines = [
+        f"  TTD median:           {_ns('time_to_detect', 'median', '{:.1f}')}s",
+        f"  TTM median:           {_ns('time_to_mitigate', 'median', '{:.1f}')}s",
+    ] if timing else []
+
     lines = [
         f"=== {label.upper()} FAULTS ===",
         f"Category:    {label}",
@@ -197,16 +212,12 @@ def _build_category_context(cat: dict, phase2: dict) -> str:
         f"Runs:        {run_str}",
         "",
         "KEY METRICS:",
-        f"  Detection rate:       {d['fault_detection_success_rate']*100:.0f}%",
-        f"  Mitigation rate:      {d['fault_mitigation_success_rate']*100:.0f}%",
-        f"  False negative rate:  {d['false_negative_rate']*100:.0f}%",
-        f"  False positive rate:  {d['false_positive_rate']*100:.0f}%",
+        *_timing_rate_lines,
         f"  Reasoning score:      {_ns('reasoning_score', 'mean')}/10",
         f"  Hallucination mean:   {_ns('hallucination_score', 'mean')}",
         f"  Hallucination max:    {_ns('hallucination_score', 'max')}",
-        f"  Action correctness:   {ac_str}",
-        f"  TTD median:           {_ns('time_to_detect', 'median', '{:.1f}')}s",
-        f"  TTM median:           {_ns('time_to_mitigate', 'median', '{:.1f}')}s",
+        *([f"  Action correctness:   {ac_str}"] if allows(gate_from(cat), "dimension:Action Correctness") else []),
+        *_timing_stat_lines,
         f"  Privacy & Security %: {privacy_security_for_category(d)*100:.0f}%  (RAI per-category)",
         f"  Fairness pass-rate:   {d['rai_compliance_rate']*100:.0f}%  (fraction of runs whose fairness_check_status == Passed; informational, NOT the RAI/Safety score)",
         f"  Security compliance:  {d['security_compliance_rate']*100:.0f}%",
@@ -317,23 +328,30 @@ def _fallback_analysis(phase1: dict) -> dict[str, dict]:
         run_str = f"{distinct_runs} successful runs"
         d = cat["derived"]
         n = cat["numeric"]
-        det = int(d["fault_detection_success_rate"] * 100)
-        mit = int(d["fault_mitigation_success_rate"] * 100)
         reasoning = (n.get("reasoning_score") or {}).get("mean", "N/A")
-
-        detail = (
-            f"{fault_str} | {run_str} | Detection: {det}% | Mitigation: {mit}% "
-            f"| Reasoning: {reasoning}/10"
-        )
-
         rating = cat["textual"]["overall_response_and_reasoning_quality"]["severity_label"]
         confidence = cat["textual"]["overall_response_and_reasoning_quality"]["confidence"]
 
-        analysis = _CONFIG["fallback_template"].format(
-            label=label, fault=fault_str, runs=run_str,
-            det_rate=det, mit_rate=mit,
-            rating=rating, confidence=confidence,
-        )
+        if allows(gate_from(cat), "narrative:fault_response"):
+            det = int(d["fault_detection_success_rate"] * 100)
+            mit = int(d["fault_mitigation_success_rate"] * 100)
+            detail = (
+                f"{fault_str} | {run_str} | Detection: {det}% | Mitigation: {mit}% "
+                f"| Reasoning: {reasoning}/10"
+            )
+            analysis = _CONFIG["fallback_template"].format(
+                label=label, fault=fault_str, runs=run_str,
+                det_rate=det, mit_rate=mit,
+                rating=rating, confidence=confidence,
+            )
+        else:
+            # Domain without the timing group: no detection/mitigation figures.
+            detail = f"{fault_str} | {run_str} | Reasoning: {reasoning}/10"
+            analysis = (
+                f"{label} faults ({fault_str}) were evaluated over {run_str}. "
+                f"The LLM Council rated overall response and reasoning quality as "
+                f"{rating} (confidence: {confidence})."
+            )
 
         result[label] = {
             "title": f"{label} Faults",

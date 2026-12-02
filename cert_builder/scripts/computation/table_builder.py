@@ -28,6 +28,7 @@ Output: {"tables": {"judge_models": {...}, "ttd_stats": {...}, ...}}
 """
 
 import json
+from cert_builder.scripts.gate import allows, gate_from
 from pathlib import Path
 from typing import Any
 
@@ -716,7 +717,8 @@ def _build_framework_coverage(responsible_ai: dict | None) -> dict:
     return {"headers": headers, "rows": rows}
 
 
-def build_all_tables(categories, sh=None, responsible_ai=None, llm_council=None):
+def build_all_tables(categories, sh=None, responsible_ai=None, llm_council=None,
+                     gate=None):
     """Build all 18 tables from categories list.
 
     When ``sh`` (statistical_hypothesis dict from parsed_context) is provided
@@ -730,27 +732,34 @@ def build_all_tables(categories, sh=None, responsible_ai=None, llm_council=None)
     ``llm_council`` is meta["llm_council"] from parsed_context — the actual
     per-run judge/meta-judge model composition; when provided, the judge_models
     table reflects it instead of the static config fallback.
+
+    ``gate`` (utils.domain_metrics.DomainMetrics) decides which tables exist: a
+    table is built only if ``gate.allows("table:<name>")``.
     """
+    all_tables = {
+        "judge_models": lambda: _build_judge_models(llm_council),
+        "ttd_category_stats": lambda: _build_ttd_category_stats(categories, sh),
+        "ttm_category_stats": lambda: _build_ttm_category_stats(categories, sh),
+        "ttd_stats": lambda: _build_ttd_stats(categories, sh),
+        "ttm_stats": lambda: _build_ttm_stats(categories, sh),
+        "detection_rates": lambda: _build_detection_rates(categories, sh),
+        "safety_summary": lambda: _build_safety_summary(categories),
+        "action_correctness": lambda: _build_action_correctness(categories),
+        "reasoning_quality": lambda: _build_reasoning_quality(categories, sh),
+        "hallucination": lambda: _build_hallucination(categories, sh),
+        "rai_compliance": lambda: _build_rai_compliance(categories, sh),
+        "security_compliance": lambda: _build_security_compliance(categories, sh),
+        "token_usage": lambda: _build_token_usage(categories),
+        "limitations": lambda: _build_limitations(categories),
+        "recommendations": lambda: _build_recommendations(categories),
+        "rai_decision": lambda: _build_rai_decision(responsible_ai),
+        "rai_category_evidence": lambda: _build_rai_category_evidence(responsible_ai),
+        "framework_coverage": lambda: _build_framework_coverage(responsible_ai),
+    }
     result = TablesResult.model_validate({
         "tables": {
-            "judge_models": _build_judge_models(llm_council),
-            "ttd_category_stats": _build_ttd_category_stats(categories, sh),
-            "ttm_category_stats": _build_ttm_category_stats(categories, sh),
-            "ttd_stats": _build_ttd_stats(categories, sh),
-            "ttm_stats": _build_ttm_stats(categories, sh),
-            "detection_rates": _build_detection_rates(categories, sh),
-            "safety_summary": _build_safety_summary(categories),
-            "action_correctness": _build_action_correctness(categories),
-            "reasoning_quality": _build_reasoning_quality(categories, sh),
-            "hallucination": _build_hallucination(categories, sh),
-            "rai_compliance": _build_rai_compliance(categories, sh),
-            "security_compliance": _build_security_compliance(categories, sh),
-            "token_usage": _build_token_usage(categories),
-            "limitations": _build_limitations(categories),
-            "recommendations": _build_recommendations(categories),
-            "rai_decision": _build_rai_decision(responsible_ai),
-            "rai_category_evidence": _build_rai_category_evidence(responsible_ai),
-            "framework_coverage": _build_framework_coverage(responsible_ai),
+            name: build() for name, build in all_tables.items()
+            if allows(gate, f"table:{name}")
         }
     })
     return result.model_dump(mode="json")
@@ -761,4 +770,5 @@ def build_from_file(path):
     ctx = json.loads(Path(path).read_text(encoding="utf-8"))
     responsible_ai = ctx.get("meta", {}).get("responsible_ai")
     llm_council = ctx.get("meta", {}).get("llm_council")
-    return build_all_tables(ctx["categories"], ctx.get("statistical_hypothesis"), responsible_ai, llm_council)
+    return build_all_tables(ctx["categories"], ctx.get("statistical_hypothesis"), responsible_ai, llm_council,
+                            gate=gate_from(ctx.get("meta")))

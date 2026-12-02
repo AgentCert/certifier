@@ -19,6 +19,7 @@ except ImportError:
     logging.basicConfig(level=logging.INFO)
 
 from utils.custom_errors import MyCustomError, OrchestratorError
+from utils.domain_metrics import require_domain_tag, resolve_domain_metrics
 
 from fault_analyzer import FaultBucketingPipeline
 from metrics_extractor import ExtractionResult, TraceMetricsExtractor
@@ -298,13 +299,47 @@ def _build_fault_config_from_bucket(bucket_data: Dict[str, Any]) -> Dict[str, An
 
 
 
+def _resolve_run_tag(trace_file: str, explicit_tag: Optional[str]) -> "tuple[str, str]":
+    """The run's domain tag: the request's override, else the ``domain_tag`` the sidecar
+    stamped on the trace. No tag / an unknown tag -> the ``default`` tag (qualitative only)."""
+    events: List[Dict[str, Any]] = []
+    try:
+        with open(trace_file, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        events = data if isinstance(data, list) else (data.get("events") or [])
+    except Exception as exc:  # noqa: BLE001 - unreadable trace: the explicit tag may still apply
+        logger.warning(f"Could not read trace {trace_file} to look for domain_tag: {exc}")
+    return require_domain_tag(explicit_tag, events)
+
+
 def _build_telemetry_gap_result(
     fault_id: str,
     bucket_data: Dict[str, Any],
     agent_id: str = "",
+    agent_domain: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Represent an injected fault with no agent events without scoring it as a miss."""
     resolved_agent_id = bucket_data.get("agent_id") or agent_id or ""
+    result = _build_telemetry_gap_result_base(fault_id, bucket_data, resolved_agent_id)
+    if not agent_domain:
+        return result  # no tag given (direct caller): unfiltered, as before tags existed
+    # `agent_domain` is the tag the caller already resolved for this agent.
+    domain = resolve_domain_metrics(agent_domain)
+    quant = result["quantitative"]
+    for name in domain.disabled_fields:
+        quant.pop(name, None)  # e.g. no detection_success / fault_injection_time for the default tag
+    quant["metric_domain"] = domain.tag
+    quant["selected_metrics"] = list(domain.selected)
+    quant["enabled_metrics"] = domain.enabled_list
+    result["metric_domain"] = domain.tag
+    return result
+
+
+def _build_telemetry_gap_result_base(
+    fault_id: str,
+    bucket_data: Dict[str, Any],
+    resolved_agent_id: str,
+) -> Dict[str, Any]:
     return {
         "fault_id": fault_id,
         "run_id": bucket_data.get("run_id", ""),
@@ -715,6 +750,7 @@ class BucketPipelineService:
         agent_id: str = "",
         config: Optional[Dict[str, Any]] = None,
         fault_windows: Optional[List[Dict[str, Any]]] = None,
+        agent_domain: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Run fault bucketing then per-bucket metric extraction (Phase 0+1).
 
@@ -733,6 +769,10 @@ class BucketPipelineService:
                               to split a trace into per-fault buckets when it
                               carries no `fault: *` spans of its own. Empty/None
                               preserves existing single-bucket-fallback behavior.
+            agent_domain:     Optional domain tag (``configs/domain_metrics.yml``)
+                              selecting which quantitative metric groups are
+                              extracted/certified (e.g. ``default`` has no TTD/TTM).
+                              Resolved from the agent's identity when omitted.
 
         Returns:
             List of per-fault result dicts, each containing ``quantitative``,
@@ -745,6 +785,14 @@ class BucketPipelineService:
                 logger.warning(f"Could not load config: {exc}. Using defaults.")
                 config = {}
         config = config or {}
+
+        # The gate's entry check, before any LLM work: the run's tag, or the ``default`` tag
+        # (qualitative metrics only) when there is none. See utils/domain_metrics.py.
+        run_tag, tag_source = _resolve_run_tag(trace_file, agent_domain)
+        logger.info(
+            f"Domain tag: {run_tag} (from {tag_source}) -> "
+            f"metrics enabled: {resolve_domain_metrics(run_tag).enabled_list}"
+        )
 
         output_path = Path(output_dir)
         buckets_dir = output_path / "fault_buckets"
@@ -814,6 +862,7 @@ class BucketPipelineService:
                 )
                 gap_result = _build_telemetry_gap_result(
                     fault_id, bucket_dict, agent_id=agent_id or "",
+                    agent_domain=run_tag,
                 )
                 metrics_file = metrics_dir / f"{safe_name}_metrics.json"
                 with open(metrics_file, "w", encoding="utf-8") as f:
@@ -832,6 +881,9 @@ class BucketPipelineService:
             # Stamp agent_id from the request so the aggregation phase can filter by it
             if agent_id:
                 fault_cfg.setdefault("agent", {})["agent_id"] = agent_id
+            # Hand the run's tag to the extractor and stamp it on the fault config.
+            domain_tag = run_tag
+            fault_cfg["agent_domain"] = domain_tag
             fault_cfg_tmp = metrics_dir / f"{safe_name}_fault_config.json"
             with open(fault_cfg_tmp, "w", encoding="utf-8") as f:
                 json.dump(fault_cfg, f, indent=2, default=str)
@@ -839,6 +891,7 @@ class BucketPipelineService:
             extractor = TraceMetricsExtractor(
                 config=config,
                 bucket_metadata=fault_cfg,
+                agent_domain=domain_tag,
             )
             try:
                 extraction_result: ExtractionResult = (
@@ -858,6 +911,9 @@ class BucketPipelineService:
                 "agent_name": quant.agent_name or "",
                 "experiment_id": quant.experiment_id or "",
                 "fault_name": bucket.fault_name,
+                # Domain tag + enabled groups travel with every per-run doc so the
+                # aggregation / certification phases can skip disabled metrics.
+                "metric_domain": quant.metric_domain or domain_tag,
                 "quantitative": quant.model_dump(mode="json"),
                 "qualitative": extraction_result.qualitative.model_dump(mode="json"),
                 "token_usage": extraction_result.token_usage.to_dict(),
