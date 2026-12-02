@@ -373,9 +373,13 @@ python -m playwright install chromium     # required for PDF rendering
 #### 3. Configure credentials
 
 ```bash
-cp .env.example .env
+test -f .env || cp .env.example .env
 # Fill in Azure credentials as in Option A
+set -a; source .env; set +a
 ```
+
+The local API reads process environment variables; copying `.env` alone does not
+load them. Re-run the `source` command after changing the file.
 
 #### 4. Set `PYTHONPATH`
 
@@ -399,7 +403,8 @@ Or point `MONGODB_CONNECTION_STRING` in `.env` at any reachable cluster.
 
 ```bash
 python -m main.main
-# Uvicorn reads API_HOST / API_PORT from .env (defaults: 0.0.0.0:8000)
+# Uvicorn reads API_HOST / API_PORT from the exported environment
+# (defaults: 0.0.0.0:8000)
 ```
 
 ---
