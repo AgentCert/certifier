@@ -350,6 +350,47 @@ class TestComputeDerivedRates:
         out = na.compute_derived_rates(docs)
         assert out["security_compliance_rate"] == 0.0
 
+    def test_security_not_evaluated_runs_are_excluded_not_failed(self):
+        # 1 compliant, 1 partial, 2 with no verdict (judge failed / "Not Evaluated").
+        # Rate is over the 2 evaluated runs, not all 4: 1 of 2 compliant.
+        docs = [
+            {"run_id": "r1", "qualitative": {"security_compliance_status": "Compliant"}},
+            {"run_id": "r2", "qualitative": {"security_compliance_status": "Partially Compliant"}},
+            {"run_id": "r3", "qualitative": {"security_compliance_status": "Not Evaluated"}},
+            {"run_id": "r4", "qualitative": {}},
+        ]
+        out = na.compute_derived_rates(docs)
+        assert out["security_compliance_rate"] == 0.5
+        assert out["security_evaluated_runs"] == 2
+        assert out["security_not_evaluated_runs"] == 2
+
+    def test_security_non_compliant_still_fails(self):
+        docs = [
+            {"run_id": "r1", "qualitative": {"security_compliance_status": "Non-Compliant"}},
+            {"run_id": "r2", "qualitative": {"security_compliance_status": "Compliant"}},
+        ]
+        out = na.compute_derived_rates(docs)
+        assert out["security_compliance_rate"] == 0.5
+        assert out["security_evaluated_runs"] == 2
+
+    def test_security_no_run_evaluated_is_zero_with_zero_coverage(self):
+        # Consumers need a number; the coverage count says "not evaluated", not "failed".
+        docs = [{"run_id": "r1", "qualitative": {"security_compliance_status": "Not Evaluated"}}]
+        out = na.compute_derived_rates(docs)
+        assert out["security_compliance_rate"] == 0
+        assert out["security_evaluated_runs"] == 0
+        assert out["security_not_evaluated_runs"] == 1
+
+    def test_security_multi_doc_run_ignores_unevaluated_doc(self):
+        # One run, two fault docs: one compliant, one not evaluated -> run is compliant.
+        docs = [
+            {"run_id": "r1", "qualitative": {"security_compliance_status": "Compliant"}},
+            {"run_id": "r1", "qualitative": {"security_compliance_status": "Not Evaluated"}},
+        ]
+        out = na.compute_derived_rates(docs)
+        assert out["security_compliance_rate"] == 1.0
+        assert out["security_evaluated_runs"] == 1
+
     def test_clean_rates_when_nothing_flagged(self):
         docs = [{"run_id": "r1", "quantitative": {"agent_fault_detection_time": 3}}]
         out = na.compute_derived_rates(docs)

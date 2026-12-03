@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import random
+import re
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Dict, List, Optional, Type, Union
 
@@ -376,6 +377,40 @@ class AzureLLMClient:
             last_exception,
         ) from last_exception
 
+    async def _run_with_rate_limit_retry(
+        self,
+        agent,
+        chat_messages,
+        gen_kwargs: Dict[str, Any],
+        logging_extra: Dict,
+        max_retries: int = 6,
+        initial_delay: float = 5.0,
+        max_delay: float = 60.0,
+    ):
+        """agent.run() with backoff on 429. Azure token limits are per minute,
+        so waits are seconds-to-a-minute, honouring "retry after N seconds"
+        when the error carries it."""
+        attempt = 0
+        while True:
+            try:
+                return await agent.run(messages=chat_messages, **gen_kwargs)
+            except Exception as e:  # noqa: BLE001 - re-raised below
+                error_str = str(e)
+                is_rate_limit = "429" in error_str or "too_many_requests" in error_str.lower() \
+                    or "rate_limit_exceeded" in error_str
+                if not is_rate_limit or attempt >= max_retries:
+                    raise
+                hinted = re.search(r"retry after (\d+) seconds?", error_str, re.IGNORECASE)
+                delay = float(hinted.group(1)) + 1 if hinted else initial_delay * (2 ** attempt)
+                delay = min(delay, max_delay) + random.uniform(0, 1)
+                attempt += 1
+                logger.warning(
+                    f"Rate limit hit (429) in structured output. Retrying in {delay:.1f}s "
+                    f"(attempt {attempt}/{max_retries})...",
+                    extra=logging_extra,
+                )
+                await asyncio.sleep(delay)
+
     async def with_structured_output(
         self,
         model_name: str,
@@ -427,8 +462,11 @@ class AzureLLMClient:
             if not self.is_reasoning_model(model_name):
                 gen_kwargs["temperature"] = temperature
 
-            # Run the agent
-            result = await agent.run(messages=chat_messages, **gen_kwargs)
+            # Run the agent; a 429 (token rate limit) is retried, otherwise
+            # the caller drops the whole batch and its metrics silently.
+            result = await self._run_with_rate_limit_retry(
+                agent, chat_messages, gen_kwargs, logging_extra
+            )
 
             # Parse and validate with Pydantic model
             try:

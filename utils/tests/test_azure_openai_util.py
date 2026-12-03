@@ -245,6 +245,36 @@ class TestStructuredOutput:
         assert isinstance(resp, Out)
         assert resp.x == 7
 
+    async def test_retries_on_429_then_succeeds(self, monkeypatch):
+        sleeps = []
+
+        async def fake_sleep(d):
+            sleeps.append(d)
+
+        monkeypatch.setattr(aou.asyncio, "sleep", fake_sleep)
+        client = AzureLLMClient({"models": {"gpt-4o": {}}})
+        ok = SimpleNamespace(text='{"y": 3}', usage_details=_usage())
+        agent = _install_agent(client, ok)
+        agent.run.side_effect = [
+            Exception("Error code: 429 - rate_limit_exceeded. Please retry after 7 seconds."),
+            Exception("Error code: 429 - too_many_requests"),
+            ok,
+        ]
+        resp, _ = await client.with_structured_output("gpt-4o", "hi", output_format=None)
+        assert resp == {"y": 3}
+        assert agent.run.call_count == 3
+        assert 8 <= sleeps[0] <= 9  # honours "retry after 7 seconds" (+1 s)
+        assert 10 <= sleeps[1] <= 11  # then exponential: 5 * 2**1
+
+    async def test_non_429_error_not_retried(self, monkeypatch):
+        monkeypatch.setattr(aou.asyncio, "sleep", AsyncMock())
+        client = AzureLLMClient({"models": {"gpt-4o": {}}})
+        agent = _install_agent(client, None)
+        agent.run.side_effect = Exception("Error code: 400 - bad request")
+        with pytest.raises(custom_errors.LLMError):
+            await client.with_structured_output("gpt-4o", "hi", output_format=None)
+        assert agent.run.call_count == 1
+
     async def test_no_format_returns_raw_dict(self):
         client = AzureLLMClient({"models": {"gpt-4o": {}}})
         result = SimpleNamespace(text='{"y": 2}', usage_details=_usage())
