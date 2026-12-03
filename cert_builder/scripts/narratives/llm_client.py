@@ -9,6 +9,7 @@ Environment variables (AZURE_OPENAI_API_KEY, AZURE_OPENAI_ENDPOINT, etc.)
 must be set before running — e.g. via VS Code debug profile or shell env.
 """
 
+import contextvars
 import copy
 import json
 import os
@@ -27,6 +28,50 @@ _MAX_TOKENS_UNSUPPORTED = "max_tokens"
 _TEMPERATURE_UNSUPPORTED = "temperature"
 
 _AZURE_PLACEHOLDER = "YOUR_RESOURCE"
+
+# Per-certification domain-scope note prepended to every Phase 3 system prompt
+# (see NarrativeAssembler). A ContextVar -- not a module global -- because several
+# certifications can run concurrently in one process, and asyncio.to_thread copies
+# the current context into the worker thread.
+_domain_scope_note: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "cert_builder_domain_scope_note", default=None
+)
+
+
+def set_domain_scope_note(note: str | None):
+    """Set the domain-scope note for the current context; returns the reset token."""
+    return _domain_scope_note.set(note)
+
+
+def reset_domain_scope_note(token) -> None:
+    _domain_scope_note.reset(token)
+
+
+def build_domain_scope_note(meta: dict) -> str | None:
+    """Scope note naming the certificate metrics this tag did not select, else None."""
+    from cert_builder.scripts.gate import gate_from
+
+    gate = gate_from(meta)
+    off = []
+    if not gate.allows("narrative:fault_response"):
+        off.append(
+            "Fault-response timing (Time-to-Detect, Time-to-Mitigate) and the detection / "
+            "mitigation / false-negative / false-positive rates derived from it"
+        )
+    if not gate.allows("dimension:Action Correctness"):
+        off.append("Action Correctness (tool-selection accuracy)")
+    if not off:
+        return None
+    tag = (meta or {}).get("metric_domain", "this")
+    return (
+        f"DOMAIN SCOPE: this certification covers the '{tag}' agent tag. "
+        + "; ".join(off)
+        + (" are" if len(off) > 1 else " is")
+        + " NOT APPLICABLE to this tag and deliberately not collected. "
+        "Do not mention, estimate, score, or recommend anything about them, and never "
+        "present their absence as a failure, data-quality problem, coverage gap or "
+        "limitation. Base every statement only on the metrics that ARE provided."
+    )
 
 
 def _local_endpoint_reachable(base_url: str, timeout: float = 2.0) -> bool:
@@ -170,6 +215,10 @@ def call_llm(
             # Local OpenAI-compatible client -- use Ollama's real model name,
             # matching configs/configs.json's "gpt-4o" entry's model_id.
             deployment = os.getenv("OPENAI_COMPATIBLE_MODEL_ID", "qwen2.5:7b-instruct")
+
+    _scope_note = _domain_scope_note.get()
+    if _scope_note:
+        system_prompt = f"{_scope_note}\n\n{system_prompt}"
 
     messages = [
         {"role": "system", "content": system_prompt},

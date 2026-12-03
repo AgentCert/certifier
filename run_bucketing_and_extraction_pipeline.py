@@ -53,6 +53,7 @@ async def run_pipeline(
     include_event_input: Optional[bool] = None,
     prompt_path: Optional[str] = None,
     debug_metrics: bool = False,
+    agent_domain: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Run the full pipeline: fault bucketing then per-bucket metric extraction.
 
@@ -79,6 +80,8 @@ async def run_pipeline(
             ``None`` -> defer to ``classifier.include_event_input`` in config.
         prompt_path: Optional path to a prompt YAML to override
             ``classifier.prompt_path`` in config.
+        agent_domain: Optional domain tag (configs/domain_metrics.yml) selecting
+            the quantitative metric groups; resolved from the agent name when omitted.
         debug_metrics: If ``True``, creates JSON files documenting why each span
             was or wasn't selected as a detection/mitigation event.
 
@@ -218,6 +221,7 @@ async def run_pipeline(
                 config=config,
                 output_dir=metrics_dir,
                 debug_metrics=debug_metrics,
+                agent_domain=agent_domain,
             )
         except MyCustomError as exc:
             logger.error(f"Extractor init failed for '{fault_id}': {exc}. Skipping.")
@@ -428,6 +432,13 @@ def main():
         action="store_true",
         help="Enable debug metrics output - creates JSON files documenting span selection reasons.",
     )
+    parser.add_argument(
+        "--agent-domain",
+        dest="agent_domain",
+        default=None,
+        help="Domain tag selecting the quantitative metric groups "
+             "(configs/domain_metrics.yml), e.g. 'sre' or 'default'.",
+    )
     args = parser.parse_args()
 
     try:
@@ -442,6 +453,7 @@ def main():
                 include_event_input=args.include_event_input,
                 prompt_path=args.prompt_path,
                 debug_metrics=args.debug_metrics,
+                agent_domain=args.agent_domain,
             )
         )
     except MyCustomError as exc:

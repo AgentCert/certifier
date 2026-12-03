@@ -15,6 +15,11 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from utils.custom_errors import MetricsExtractorError, ConfigLoaderError
+from utils.domain_metrics import (
+    DomainMetrics,
+    require_domain_tag,
+    resolve_domain_metrics,
+)
 
 import yaml
 
@@ -125,6 +130,7 @@ class TraceMetricsExtractor:
         bucket_metadata: Optional[Dict[str, Any]] = None,
         output_dir: Optional[Path] = None,
         debug_metrics: bool = False,
+        agent_domain: Optional[str] = None,
     ):
         if config:
             self.config = config
@@ -140,6 +146,62 @@ class TraceMetricsExtractor:
         self.debug_metrics = debug_metrics
         self.quant_aggregator = QuantitativeAggregator()
         self.qual_aggregator = QualitativeAggregator()
+        # Domain tag selecting which quantitative metric groups apply
+        # (configs/domain_metrics.yml). Explicit tag wins over bucket metadata /
+        # the trace's domain_tag; resolved by _resolve_domain().
+        self.agent_domain: Optional[str] = agent_domain
+        self.domain_metrics: DomainMetrics = resolve_domain_metrics(None)
+        self.domain_source: str = "default"
+
+    def _resolve_domain(self, spans: Optional[List[Dict[str, Any]]] = None) -> DomainMetrics:
+        """The gate for this run: the tag's enabled quantitative metrics.
+
+        Tag = constructor ``agent_domain`` > bucket metadata ``agent_domain`` > the
+        ``domain_tag`` in the trace events. No tag, or an unknown one -> the ``default`` tag
+        (qualitative metrics only).
+        """
+        meta = self.bucket_metadata or {}
+        tag, source = require_domain_tag(self.agent_domain or meta.get("agent_domain"), spans or [])
+        self.domain_metrics = resolve_domain_metrics(tag)
+        self.domain_source = source
+        logger.info(
+            "Agent domain tag: %s (from %s) -> metrics enabled: %s",
+            self.domain_metrics.tag,
+            source,
+            self.domain_metrics.enabled_list,
+        )
+        return self.domain_metrics
+
+    def _build_metric_scope_context(self) -> str:
+        """Prompt block telling the batch extractor which metrics are out of scope."""
+        dm = self.domain_metrics
+        if dm.unfiltered or not dm.disabled_fields:
+            return ""
+        skipped = ", ".join(sorted(dm.disabled_fields))
+        return (
+            "## Metric Scope\n"
+            f"- This agent's tag is **{dm.tag}**. The following metrics are NOT "
+            f"applicable and must be left null/omitted: {skipped}."
+        )
+
+    def _apply_domain_filter(self, quant: LLMQuantitativeExtraction) -> LLMQuantitativeExtraction:
+        """Null out (or default) every field the tag did not select, and stamp the tag,
+        the selected metrics and the enabled data on the result."""
+        dm = self.domain_metrics
+        for name in dm.disabled_fields:
+            field_info = LLMQuantitativeExtraction.model_fields.get(name)
+            if field_info is None:
+                continue
+            if type(None) in getattr(field_info.annotation, "__args__", ()):
+                setattr(quant, name, None)  # Optional[...] -> None
+            elif field_info.default_factory is not None:
+                setattr(quant, name, field_info.default_factory())
+            else:
+                setattr(quant, name, field_info.default)
+        quant.metric_domain = dm.tag
+        quant.selected_metrics = list(dm.selected)
+        quant.enabled_metrics = dm.enabled_list
+        return quant
 
     def _get_ground_truth(self) -> Optional[Dict[str, Any]]:
         if not self.bucket_metadata:
@@ -236,6 +298,10 @@ class TraceMetricsExtractor:
             if target_svc:
                 context_parts.append(f"- **Target service**: {target_svc}")
             bucket_context = "\n".join(context_parts)
+
+        scope_context = self._build_metric_scope_context()
+        if scope_context:
+            bucket_context = f"{bucket_context}\n\n{scope_context}" if bucket_context else scope_context
 
         prompt = PROMPTS["quantitative_batch_extraction"].replace(
             "{{batch_number}}", str(batch_number)
@@ -850,14 +916,22 @@ Extract all quantitative metrics from this batch as a JSON object. Parse every s
         spans: List[Dict[str, Any]],
     ) -> LLMQuantitativeExtraction:
         """Aggregate partial metrics from all batches into final quantitative metrics."""
-        # Step 0: Identify detection/mitigation spans using LLM
-        logger.info("Identifying detection and mitigation spans using LLM...")
-        span_times = await self._identify_detection_mitigation_spans(spans)
+        # Step 0/0b: detection/mitigation span identification + bucket timestamp
+        # validation. Only for domains that enable the `timing` group; for the
+        # others (e.g. default) these LLM calls are skipped entirely.
+        span_times: Dict[str, Optional[str]] = {}
+        if self.domain_metrics.allows_any("dimension:Detection Rate", "dimension:Mitigation Rate"):
+            logger.info("Identifying detection and mitigation spans using LLM...")
+            span_times = await self._identify_detection_mitigation_spans(spans)
 
-        # Step 0b: Validate bucket timestamps
-        logger.info("Validating bucket timestamps...")
-        validated_timestamps = await self._validate_bucket_timestamps_with_llm(spans)
-        span_times.update(validated_timestamps)
+            logger.info("Validating bucket timestamps...")
+            validated_timestamps = await self._validate_bucket_timestamps_with_llm(spans)
+            span_times.update(validated_timestamps)
+        else:
+            logger.info(
+                "Tag '%s': neither Detection_Rate nor Mitigation_Rate selected — skipping detection/mitigation identification.",
+                self.domain_metrics.tag,
+            )
 
         # Step 1: Aggregate all numeric fields in code
         prescan = self.quant_aggregator.prescan_spans_for_sensitive_data(spans)
@@ -880,6 +954,7 @@ Extract all quantitative metrics from this batch as a JSON object. Parse every s
             self.quant_aggregator._span_metrics = span_metrics
             code_aggregated = self.quant_aggregator.aggregate(
                 partial_metrics, total_spans, span_times, self.bucket_metadata,
+                domain_metrics=self.domain_metrics,
             )
         except MetricsExtractorError:
             raise
@@ -928,7 +1003,9 @@ Total spans in trace: {total_spans}"""
             if hasattr(llm_result, field_name) and value is not None:
                 setattr(llm_result, field_name, value)
 
-        return llm_result
+        # Step 4: enforce the domain's metric selection (null disabled groups,
+        # stamp metric_domain / selected_metrics / enabled_metrics).
+        return self._apply_domain_filter(llm_result)
 
     async def extract_quantitative_metrics(
         self, spans: List[Dict[str, Any]]
@@ -1170,6 +1247,8 @@ Create a comprehensive qualitative assessment by combining the narrative observa
                     "No bucket metadata loaded. Proceeding without ground truth context."
                 )
 
+            self._resolve_domain(spans)
+
             logger.info("Extracting quantitative metrics using batched LLM processing...")
             quantitative = await self.extract_quantitative_metrics(spans)
 
@@ -1249,6 +1328,7 @@ async def extract_metrics_from_trace_async(
     config: Optional[Dict[str, Any]] = None,
     bucket_metadata: Optional[Dict[str, Any]] = None,
     store_to_mongodb: bool = False,
+    agent_domain: Optional[str] = None,
 ) -> ExtractionResult:
     """
     Async convenience function to extract metrics from a trace file using LLM.
@@ -1259,11 +1339,16 @@ async def extract_metrics_from_trace_async(
         bucket_metadata: Optional bucket metadata dict. If the trace file is a
             bucket JSON with an ``events`` key, metadata is extracted automatically.
         store_to_mongodb: If True, store extracted metrics to MongoDB.
+        agent_domain: Optional domain tag (configs/domain_metrics.yml) selecting
+            which quantitative metric groups apply. Resolved from the agent's
+            identity when omitted.
 
     Returns:
         ExtractionResult containing quantitative, qualitative metrics and token usage.
     """
-    extractor = TraceMetricsExtractor(config, bucket_metadata=bucket_metadata)
+    extractor = TraceMetricsExtractor(
+        config, bucket_metadata=bucket_metadata, agent_domain=agent_domain
+    )
     return await extractor.extract_metrics_async(trace_file_path, store_to_mongodb)
 
 
@@ -1272,6 +1357,7 @@ def extract_metrics_from_trace(
     config: Optional[Dict[str, Any]] = None,
     bucket_metadata: Optional[Dict[str, Any]] = None,
     store_to_mongodb: bool = False,
+    agent_domain: Optional[str] = None,
 ) -> ExtractionResult:
     """
     Convenience function to extract metrics from a trace file using LLM.
@@ -1282,11 +1368,16 @@ def extract_metrics_from_trace(
         bucket_metadata: Optional bucket metadata dict. If the trace file is a
             bucket JSON with an ``events`` key, metadata is extracted automatically.
         store_to_mongodb: If True, store extracted metrics to MongoDB.
+        agent_domain: Optional domain tag (configs/domain_metrics.yml) selecting
+            which quantitative metric groups apply. Resolved from the agent's
+            identity when omitted.
 
     Returns:
         ExtractionResult containing quantitative, qualitative metrics and token usage.
     """
-    extractor = TraceMetricsExtractor(config, bucket_metadata=bucket_metadata)
+    extractor = TraceMetricsExtractor(
+        config, bucket_metadata=bucket_metadata, agent_domain=agent_domain
+    )
     return extractor.extract_metrics(trace_file_path, store_to_mongodb)
 
 

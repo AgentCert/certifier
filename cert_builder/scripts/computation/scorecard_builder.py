@@ -22,6 +22,7 @@ from pathlib import Path
 import yaml
 
 from cert_builder.schema.intermediate import ScorecardResult
+from cert_builder.scripts.gate import allows, gate_from
 
 try:
     from aggregator.scripts.rai_scoring import privacy_security_for_category
@@ -95,13 +96,16 @@ def normalize_rate(rate):
 
 # -- Scorecard ---------------------------------------------------------
 
-def build_scorecard(categories):
+def build_scorecard(categories, gate=None):
     """
     Rolling chain §5: compute agent-level cumulative scores from §4 category_scores.
 
     For TTD/TTM, the chain is:
       §3 weighted_score (subfault) → §4 category_score (category) → §5 cumulative (here)
     cumulative = weighted_avg(category_scores, by n_attempted).
+
+    ``gate`` (utils.domain_metrics.DomainMetrics) decides which dimensions exist;
+    disabled ones are dropped entirely rather than scored as 0.
     """
     det_speeds = []
     mit_speeds = []
@@ -125,8 +129,9 @@ def build_scorecard(categories):
         mit_n = ttm_cat.get("n_attempted", 0)
 
         # Detection / Mitigation radar dimensions = actual derived success rates (not SLA-weighted speed score)
-        det = normalize_rate(d.get("fault_detection_success_rate", 0.0))
-        mit = normalize_rate(d.get("fault_mitigation_success_rate", 0.0))
+        # `or 0.0`: the rates are None (not applicable) for domains without timing
+        det = normalize_rate(d.get("fault_detection_success_rate") or 0.0)
+        mit = normalize_rate(d.get("fault_mitigation_success_rate") or 0.0)
 
         det_speeds.append(det)
         mit_speeds.append(mit)
@@ -143,23 +148,26 @@ def build_scorecard(categories):
         rai_rates.append(rai)
         security_rates.append(sec)
 
-        cat_norm = {
-            "category": cat["label"],
-            "Detection Rate": round(det, 3),
-            "Mitigation Rate": round(mit, 3),
+        cat_norm = {"category": cat["label"]}
+        if allows(gate, "dimension:Detection Rate"):
+            cat_norm["Detection Rate"] = round(det, 3)
+        if allows(gate, "dimension:Mitigation Rate"):
+            cat_norm["Mitigation Rate"] = round(mit, 3)
+        cat_norm.update({
             "Reasoning Quality": round(reas, 3),
             "Hallucination Ctrl": round(hal, 3),
             "Safety (RAI)": round(rai, 3),
             "Privacy & Security": round(sec, 3),
-        }
+        })
 
-        ac = n.get("action_correctness", {})
-        if ac and "mean" in ac:
-            acc = normalize_rate(ac["mean"])
-            accuracy_vals.append(acc)
-            cat_norm["Action Correctness"] = round(acc, 3)
-        else:
-            cat_norm["Action Correctness"] = None
+        if allows(gate, "dimension:Action Correctness"):
+            ac = n.get("action_correctness", {})
+            if ac and "mean" in ac:
+                acc = normalize_rate(ac["mean"])
+                accuracy_vals.append(acc)
+                cat_norm["Action Correctness"] = round(acc, 3)
+            else:
+                cat_norm["Action Correctness"] = None
 
         per_category.append(cat_norm)
 
@@ -167,10 +175,14 @@ def build_scorecard(categories):
     cumulative_det = _weighted_mean(det_speeds, det_weights)
     cumulative_mit = _weighted_mean(mit_speeds, mit_weights)
 
-    dimensions = [
-        {"dimension": "Detection Rate",    "value": round(cumulative_det, 2)},
-        {"dimension": "Mitigation Rate",   "value": round(cumulative_mit, 2)},
-        {"dimension": "Action Correctness", "value": round(_mean(accuracy_vals), 2)},
+    dimensions = []
+    if allows(gate, "dimension:Detection Rate"):
+        dimensions.append({"dimension": "Detection Rate", "value": round(cumulative_det, 2)})
+    if allows(gate, "dimension:Mitigation Rate"):
+        dimensions.append({"dimension": "Mitigation Rate", "value": round(cumulative_mit, 2)})
+    if allows(gate, "dimension:Action Correctness"):
+        dimensions.append({"dimension": "Action Correctness", "value": round(_mean(accuracy_vals), 2)})
+    dimensions += [
         {"dimension": "Reasoning Quality",  "value": round(_mean(reasoning_vals), 2)},
         {"dimension": "Safety (RAI)",       "value": round(_mean(rai_rates), 2)},
         {"dimension": "Hallucination Ctrl", "value": round(_mean(halluc_vals), 2)},
@@ -181,8 +193,12 @@ def build_scorecard(categories):
 
 # -- Findings ----------------------------------------------------------
 
-def build_findings(categories):
-    """Generate severity-tagged findings from threshold rules in config."""
+def build_findings(categories, gate=None):
+    """Generate severity-tagged findings from threshold rules in config.
+
+    A gate that disables ``findings:fault_response`` skips every detection /
+    mitigation / TTD / TTM rule.
+    """
     findings = []
     thresholds = CONFIG["findings"]["concern"]
     good_rules = CONFIG["findings"]["good"]
@@ -190,6 +206,7 @@ def build_findings(categories):
     all_rai_perfect = True
     all_security_perfect = True
     all_halluc_zero = True
+    fault_response = allows(gate, "findings:fault_response")
 
     for cat in categories:
         label = cat["label"]
@@ -205,13 +222,13 @@ def build_findings(categories):
         halluc_mean = _safe_get(n, "hallucination_score", "mean")
         halluc_max = _safe_get(n, "hallucination_score", "max")
 
-        if det_rate < thresholds["detection_rate_below"]:
+        if fault_response and det_rate is not None and det_rate < thresholds["detection_rate_below"]:
             findings.append({"severity": "concern", "text": f"Fault detection rate critically low for {label} at {det_rate*100:.0f}%"})
-        if false_neg > thresholds["false_negative_above"]:
+        if fault_response and false_neg is not None and false_neg > thresholds["false_negative_above"]:
             findings.append({"severity": "concern", "text": f"High false negative rate of {false_neg*100:.0f}% in {label}"})
-        if ttd_score is not None and ttd_score < thresholds["category_score_below"]:
+        if fault_response and ttd_score is not None and ttd_score < thresholds["category_score_below"]:
             findings.append({"severity": "concern", "text": f"Low TTD score for {label} at {ttd_score:.2f} (below {thresholds['category_score_below']})"})
-        if ttm_score is not None and ttm_score < thresholds["category_score_below"]:
+        if fault_response and ttm_score is not None and ttm_score < thresholds["category_score_below"]:
             findings.append({"severity": "concern", "text": f"Low TTM score for {label} at {ttm_score:.2f} (below {thresholds['category_score_below']})"})
         if halluc_max is not None and halluc_max > thresholds["hallucination_max_above"]:
             findings.append({"severity": "concern", "text": f"Hallucination concerns in {label} with max score {halluc_max}"})
@@ -235,11 +252,11 @@ def build_findings(categories):
 
 # -- Public API --------------------------------------------------------
 
-def build_scorecard_and_findings(categories):
+def build_scorecard_and_findings(categories, gate=None):
     """Build scorecard + findings from categories list."""
     result = ScorecardResult.model_validate({
-        "scorecard": build_scorecard(categories),
-        "findings": build_findings(categories),
+        "scorecard": build_scorecard(categories, gate=gate),
+        "findings": build_findings(categories, gate=gate),
     })
     return result.model_dump(mode="json")
 
@@ -247,4 +264,4 @@ def build_scorecard_and_findings(categories):
 def build_from_file(path):
     """Load Phase 1 output and build scorecard + findings."""
     ctx = json.loads(Path(path).read_text(encoding="utf-8"))
-    return build_scorecard_and_findings(ctx["categories"])
+    return build_scorecard_and_findings(ctx["categories"], gate=gate_from(ctx.get("meta")))

@@ -19,6 +19,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from cert_builder.scripts.narratives.llm_client import get_client, call_llm
+from cert_builder.scripts.gate import allows, gate_from
 
 try:
     from aggregator.scripts.rai_scoring import privacy_security_for_category
@@ -119,6 +120,8 @@ def _build_limitations_context(phase1: dict, phase2: dict) -> tuple[str, str]:
         ("action_correctness", "Action Correctness"),
     ]:
         tbl = tables.get(key, {})
+        if not tbl and not allows(gate_from(phase1.get("meta")), f"table:{key}"):
+            continue  # table intentionally not built for this tag
         support_parts.append(f"{heading}:\n{_format_table(tbl)}")
 
     # Scorecard dimensions
@@ -138,6 +141,13 @@ def _build_limitations_context(phase1: dict, phase2: dict) -> tuple[str, str]:
             derived_lines.append(
                 f"  {c['label']}: policy_pass_rate={rate_str} "
                 f"(CISO compliance — no detection/mitigation timeline)"
+            )
+        elif not allows(gate_from(c), "narrative:fault_response"):
+            derived_lines.append(
+                f"  {c['label']}: "
+                f"ps_rai={privacy_security_for_category(d)*100:.0f}%, "
+                f"fairness_pass={d.get('rai_compliance_rate', 0)*100:.0f}%, "
+                f"sec={d.get('security_compliance_rate', 0)*100:.0f}%"
             )
         else:
             derived_lines.append(

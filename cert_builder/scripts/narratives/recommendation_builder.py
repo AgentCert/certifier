@@ -18,6 +18,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from cert_builder.scripts.narratives.llm_client import get_client, call_llm
+from cert_builder.scripts.gate import allows, gate_from
 
 # ---------------------------------------------------------------------------
 # Load prompt config
@@ -113,6 +114,8 @@ def _build_recommendations_context(
         ("action_correctness", "Action Correctness"),
     ]:
         tbl = tables.get(key, {})
+        if not tbl and not allows(gate_from(phase1.get("meta")), f"table:{key}"):
+            continue  # table intentionally not built for this tag
         support_parts.append(f"{heading}:\n{_format_table(tbl)}")
 
     dims = phase2.get("scorecard", {}).get("dimensions", [])

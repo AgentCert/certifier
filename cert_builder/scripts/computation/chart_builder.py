@@ -33,6 +33,7 @@ Rendering options (default: data only, no images):
 """
 
 import json
+from cert_builder.scripts.gate import allows, gate_from
 from pathlib import Path
 from typing import Any
 
@@ -227,11 +228,13 @@ def _build_rates_bar(categories):
     }
 
 
-def _build_accuracy_heatmap(categories):
+def _build_accuracy_heatmap(categories, gate=None):
     scale = CONFIG["score_scale"]
     cat_labels = _labels(categories)
-    metric_labels = ["Action Correctness", "Reasoning Score",
-                     "Hallucination Control"]
+    # The Action Correctness column exists only if the tag selected that metric.
+    with_ac = allows(gate, "dimension:Action Correctness")
+    metric_labels = (["Action Correctness"] if with_ac else []) + ["Reasoning Score",
+                                                                   "Hallucination Control"]
 
     # Transposed layout: rows = categories, cols = metrics
     values = []          # normalized 0-1 for color scale
@@ -253,8 +256,8 @@ def _build_accuracy_heatmap(categories):
         hal_mean = _safe_get(n, "hallucination_score", "mean")
         hal_ctrl = _clamp(1 - hal_mean / scale)
 
-        values.append([ac_norm, reas_norm, hal_ctrl])
-        display_values.append([ac_raw, reas_raw, hal_ctrl])
+        values.append(([ac_norm] if with_ac else []) + [reas_norm, hal_ctrl])
+        display_values.append(([ac_raw] if with_ac else []) + [reas_raw, hal_ctrl])
 
     return {
         "chart_type": "heatmap",
@@ -455,7 +458,8 @@ def _compute_mean_tokens(run_level_tokens):
 
 def build_all_charts(categories, scorecard_dimensions, run_level_tokens=None,
                      responsible_ai=None,
-                     render=False, encode_base64=False, output_dir=None):
+                     render=False, encode_base64=False, output_dir=None,
+                     gate=None):
     """Build all 10 chart data structures.
 
     Args:
@@ -467,14 +471,20 @@ def build_all_charts(categories, scorecard_dimensions, run_level_tokens=None,
         encode_base64: if True, also add base64-encoded image strings
                        (only used when render=True).
         output_dir: directory to save PNGs (default: temp/charts).
+        gate: utils.domain_metrics.DomainMetrics; a chart is built only if
+            ``gate.allows("chart:<name>")``.
     """
+    gated = {
+        "ttd_bar":   lambda: _build_ttd_bar(categories),
+        "ttm_bar":   lambda: _build_ttm_bar(categories),
+        "rates_bar": lambda: _build_rates_bar(categories),
+    }
+    timing_charts = {k: build() for k, build in gated.items() if allows(gate, f"chart:{k}")}
     result = ChartsResult.model_validate({
         "charts": {
             "scorecard_radar":   _build_scorecard_radar(scorecard_dimensions),
-            "ttd_bar":           _build_ttd_bar(categories),
-            "ttm_bar":           _build_ttm_bar(categories),
-            "rates_bar":         _build_rates_bar(categories),
-            "accuracy_heatmap":  _build_accuracy_heatmap(categories),
+            **timing_charts,
+            "accuracy_heatmap":  _build_accuracy_heatmap(categories, gate),
             "reasoning_bar":     _build_reasoning_bar(categories),
             "hallucination_bar": _build_hallucination_bar(categories),
             "token_stacked":     _build_token_stacked(categories, run_level_tokens),
@@ -510,7 +520,8 @@ def build_from_file(phase1_path, scorecard_dimensions,
                                      run_level_tokens=run_level_tokens,
                                      responsible_ai=responsible_ai,
                                      render=render, encode_base64=encode_base64,
-                                     output_dir=output_dir)
+                                     output_dir=output_dir,
+                                     gate=gate_from(ctx.get("meta")))
     
     # Compute overall mean tokens and add to token_stacked chart
     mean_tokens = _compute_mean_tokens(run_level_tokens)

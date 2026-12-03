@@ -6,7 +6,7 @@ Living record of findings from real AgentCert runs: detection performance, PII e
 
 ## Sub-Pages
 
-- [6.1 TTD Observation](06-Observations/6.1-TTD-Observation)
-- [6.2 PII Observation](06-Observations/6.2-PII-Observation)
-- [6.3 Hallucination Observation](06-Observations/6.3-Hallucination-Observation)
-- [6.4 Fault Bucketing and Detection Findings](06-Observations/6.4-Fault-Bucketing-And-Detection-Findings)
+- [6.1 TTD Observation](06-Observations/6.1-TTD-Observation.md)
+- [6.2 PII Observation](06-Observations/6.2-PII-Observation.md)
+- [6.3 Hallucination Observation](06-Observations/6.3-Hallucination-Observation.md)
+- [6.4 Fault Bucketing and Detection Findings](06-Observations/6.4-Fault-Bucketing-And-Detection-Findings.md)

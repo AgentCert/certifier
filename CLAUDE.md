@@ -65,6 +65,10 @@ Raw Langfuse trace (JSON)
 | `utils/` | All | Shared: config loader, AzureLLMClient, MongoDB client, logging, errors |
 | `mock_trace_generator/` | Test | Generates synthetic traces for testing without Azure OpenAI calls |
 
+### Agent tag → certificate metrics
+
+The agent's chart sets `agent.domainTag` (e.g. `sre`); the sidecar stamps it on every LLM call, so it is in the Langfuse trace. `configs/domain_metrics.yml` lists, per tag, the certificate metrics it shows (e.g. `sre: [Detection_Rate, Mitigation_Rate, Action_Correctness, Quality, RAI, Privacy]`). Selectable (quantitative): `Detection_Rate`, `Mitigation_Rate`, `Action_Correctness`; qualitative / RAI / Privacy are always on. `utils/domain_metrics.py` is the single gate: `require_domain_tag` gives a run with no tag (or an unknown tag) the `default` tag — qualitative metrics only — and rejects an unrecognised metric name inside a tag's list, all before any work; `DomainMetrics.allows("<kind>:<item>")` is asked by extraction, aggregation and `cert_builder` (via `cert_builder/scripts/gate.py`). Per-run docs carry `metric_domain`, `selected_metrics`, `enabled_metrics`; `None` downstream means "not applicable". Onboard an agent by setting its chart's `domainTag` and adding the tag to the YAML. See `../docs_2/Domain-based-metrics/README.md`.
+
 ### Key Design Patterns
 
 **Deterministic numeric aggregation**: All statistics (mean, median, p95, success rates) are pure Python — no LLM arithmetic, fully reproducible.
