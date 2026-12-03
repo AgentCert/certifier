@@ -287,6 +287,10 @@ def _build_fault_config_from_bucket(bucket_data: Dict[str, Any]) -> Dict[str, An
             "target_service": bucket_data.get("target_pod", ""),
             "target_namespace": bucket_data.get("namespace", ""),
         },
+        # The injected fault's real target (e.g. {"workload_ref": "Service/carts-db",
+        # "namespace": "sock-shop"}), recorded by the fault span. Used to check the
+        # agent's changes for collateral damage (metrics_extractor.collateral_changes).
+        "target": (bucket_data.get("injection_metadata") or {}).get("target") or {},
         "ground_truth": ground_truth,
         "agent": {
             "agent_id": bucket_data.get("agent_id"),

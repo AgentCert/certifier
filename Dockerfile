@@ -47,6 +47,10 @@ RUN pip install --upgrade pip && \
 # Pin the cache to /opt so the runtime stage can copy it in, and so the
 # non-root user in the runtime stage can read it.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
+# playwright's bundled Node driver links libatomic.so.1 (newer releases; the
+# slim base lacks it -> "playwright install" exits 127). Runtime needs it too.
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
+    && rm -rf /var/lib/apt/lists/*
 RUN playwright install chromium && chmod -R a+rX /opt/playwright-browsers
 
 
@@ -81,6 +85,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libcairo2 \
         libasound2 \
         fonts-liberation \
+        libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Bring the playwright-downloaded chromium binaries across from the builder

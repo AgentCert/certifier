@@ -86,6 +86,8 @@ class DerivedRates(BaseModel):
     false_positive_rate: Optional[float] = None
     rai_compliance_rate: Optional[float] = None
     security_compliance_rate: Optional[float] = None
+    security_evaluated_runs: Optional[int] = None
+    security_not_evaluated_runs: Optional[int] = None
 
 
 class TextualConsensus(BaseModel):

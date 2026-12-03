@@ -69,6 +69,11 @@ class TestBuildFaultConfig:
         cfg = _build_fault_config_from_bucket({"ground_truth": {"foo": "bar"}})
         assert cfg["ground_truth"]["foo"] == "bar"
 
+    def test_fault_target_is_passed_through_for_the_collateral_check(self):
+        bucket = {"injection_metadata": {"target": {"workload_ref": "Service/carts-db", "namespace": "sock-shop"}}}
+        assert _build_fault_config_from_bucket(bucket)["target"]["workload_ref"] == "Service/carts-db"
+        assert _build_fault_config_from_bucket({})["target"] == {}
+
 
 class TestTelemetryGapResult:
     def test_preserves_fault_identity_without_claiming_detection(self):
