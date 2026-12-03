@@ -39,6 +39,13 @@ def main():
         action="store_true",
         help="Store extracted metrics to MongoDB.",
     )
+    parser.add_argument(
+        "--agent-domain",
+        default=None,
+        help="Domain tag selecting the quantitative metric groups "
+             "(configs/domain_metrics.yml), e.g. 'sre' or 'default'. "
+             "Resolved from the agent identity when omitted.",
+    )
     args = parser.parse_args()
 
     results = asyncio.run(
@@ -47,6 +54,7 @@ def main():
             output_dir=args.output_dir,
             batch_size=args.batch_size,
             store_to_mongodb=args.store,
+            agent_domain=args.agent_domain,
         )
     )
 

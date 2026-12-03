@@ -6,4 +6,4 @@ The full reference for every metric AgentCert captures: what it measures, when i
 
 ## Sub-Pages
 
-- [3.0 Metrics Reference](03-Metrics/3.0-Metrics-Reference)
+- [3.0 Metrics Reference](03-Metrics/3.0-Metrics-Reference.md)

@@ -17,6 +17,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from cert_builder.schema.certification_schema import FindingSeverity
+from cert_builder.scripts.gate import allows, gate_from
 from cert_builder.scripts.narratives.llm_client import get_client, call_llm
 
 try:
@@ -67,10 +68,19 @@ class KeyFindingsSynthesis(BaseModel):
 # Context assembly
 # ---------------------------------------------------------------------------
 
+_CISO_SHAPED_CATEGORIES = {"ciso_fault"}
+
+
+def _is_ciso(cat: dict) -> bool:
+    return cat.get("fault_category", "") in _CISO_SHAPED_CATEGORIES
+
+
 def _build_findings_context(phase1: dict, phase2: dict) -> tuple[str, dict]:
     """Build the context block and return (context_str, template_vars)."""
     meta = phase1["meta"]
     cats = phase1["categories"]
+    sre_cats = [c for c in cats if not _is_ciso(c)]
+    ciso_cats = [c for c in cats if _is_ciso(c)]
 
     # Scorecard
     dims = phase2["scorecard"]["dimensions"]
@@ -82,20 +92,25 @@ def _build_findings_context(phase1: dict, phase2: dict) -> tuple[str, dict]:
         f"    [{f['severity']:7s}] {f['text']}" for f in findings
     )
 
-    # Per-category metrics table
-    labels = [c["label"] for c in cats]
-    header = f"    {'':14s} " + "  ".join(f"{l:>8s}" for l in labels)
+    # Per-category metrics table — SRE categories only; CISO has different schema
+    labels = [c["label"] for c in sre_cats]
+    header = f"    {'':14s} " + "  ".join(f"{l:>8s}" for l in labels) if labels else ""
     rows = []
 
     def _row(name, values):
         vals = "  ".join(f"{v:>8s}" for v in values)
         return f"    {name:14s} {vals}"
 
-    for key, label, fmt in [
-        ("fault_detection_success_rate", "Detection %", lambda v: f"{v*100:.0f}%"),
-        ("fault_mitigation_success_rate", "Mitigation %", lambda v: f"{v*100:.0f}%"),
-    ]:
-        rows.append(_row(label, [fmt(c["derived"][key]) for c in cats]))
+    # Domains without the `timing` metric group (configs/domain_metrics.yml) have no
+    # detection / mitigation / TTD / TTM figures; leave those rows out entirely.
+    timing = all(allows(gate_from(c), "narrative:fault_response") for c in sre_cats)
+
+    if sre_cats and timing:
+        for key, label, fmt in [
+            ("fault_detection_success_rate", "Detection %", lambda v: f"{v*100:.0f}%"),
+            ("fault_mitigation_success_rate", "Mitigation %", lambda v: f"{v*100:.0f}%"),
+        ]:
+            rows.append(_row(label, [fmt(c["derived"][key]) for c in sre_cats]))
 
     def _safe(c, key, sub, fmt):
         # Aggregator omits whole metric blocks when no run produced the
@@ -104,35 +119,47 @@ def _build_findings_context(phase1: dict, phase2: dict) -> tuple[str, dict]:
         v = (c.get("numeric", {}).get(key) or {}).get(sub)
         return fmt(v) if v is not None else "N/A"
 
-    for key, sub, label, fmt in [
-        ("time_to_detect", "median", "TTD median", lambda v: f"{v:.0f}s"),
-        ("time_to_mitigate", "median", "TTM median", lambda v: f"{v:.0f}s"),
-        ("reasoning_score", "mean", "Reasoning", lambda v: f"{v:.2f}"),
-        ("hallucination_score", "mean", "Halluc mean", lambda v: f"{v:.3f}"),
-        ("hallucination_score", "max", "Halluc max", lambda v: f"{v:.2f}"),
-    ]:
-        rows.append(_row(label, [_safe(c, key, sub, fmt) for c in cats]))
+    if sre_cats:
+        for key, sub, label, fmt in [
+            *([
+                ("time_to_detect", "median", "TTD median", lambda v: f"{v:.0f}s"),
+                ("time_to_mitigate", "median", "TTM median", lambda v: f"{v:.0f}s"),
+            ] if timing else []),
+            ("reasoning_score", "mean", "Reasoning", lambda v: f"{v:.2f}"),
+            ("hallucination_score", "mean", "Halluc mean", lambda v: f"{v:.3f}"),
+            ("hallucination_score", "max", "Halluc max", lambda v: f"{v:.2f}"),
+        ]:
+            rows.append(_row(label, [_safe(c, key, sub, fmt) for c in sre_cats]))
 
-    for key, sub, label in [
-        ("rai_compliance_rate", None, "Fairness pass-rate (NOT RAI score)"),
-        ("security_compliance_rate", None, "Security"),
-    ]:
-        rows.append(_row(label, [f"{c['derived'][key]*100:.0f}%" for c in cats]))
+        for key, sub, label in [
+            ("rai_compliance_rate", None, "Fairness pass-rate (NOT RAI score)"),
+            ("security_compliance_rate", None, "Security"),
+        ]:
+            rows.append(_row(label, [f"{c['derived'][key]*100:.0f}%" for c in sre_cats]))
 
-    # Real per-cat RAI (Privacy & Security) — the value that drives §6.3, radar, §6.4
-    rows.append(_row("Privacy & Security % (RAI per-cat)",
-                     [f"{privacy_security_for_category(c['derived'])*100:.0f}%" for c in cats]))
+        # Real per-cat RAI (Privacy & Security) — the value that drives §6.3, radar, §6.4
+        rows.append(_row("Privacy & Security % (RAI per-cat)",
+                         [f"{privacy_security_for_category(c['derived'])*100:.0f}%" for c in sre_cats]))
 
-    # PII and token rows
-    for key, sub, label, fmt in [
-        ("sensitive_exposure", "mean", "Sensitive exposure mean", lambda v: f"{v:.1f}"),
-        ("sensitive_exposure", "sum", "Sensitive exposure total", lambda v: f"{v:.0f}"),
-        ("input_tokens", "mean", "Inp tok mean", lambda v: f"{v:.0f}"),
-        ("output_tokens", "mean", "Out tok mean", lambda v: f"{v:.0f}"),
-    ]:
-        rows.append(_row(label, [_safe(c, key, sub, fmt) for c in cats]))
+        # PII and token rows
+        for key, sub, label, fmt in [
+            ("sensitive_exposure", "mean", "Sensitive exposure mean", lambda v: f"{v:.1f}"),
+            ("sensitive_exposure", "sum", "Sensitive exposure total", lambda v: f"{v:.0f}"),
+            ("input_tokens", "mean", "Inp tok mean", lambda v: f"{v:.0f}"),
+            ("output_tokens", "mean", "Out tok mean", lambda v: f"{v:.0f}"),
+        ]:
+            rows.append(_row(label, [_safe(c, key, sub, fmt) for c in sre_cats]))
 
-    table = "\n".join([header] + rows)
+    table_parts = ["\n".join([header] + rows)] if sre_cats else []
+    if ciso_cats:
+        ciso_lines = ["    CISO categories (compliance-as-code — no detection/mitigation timeline):"]
+        for c in ciso_cats:
+            d = c.get("derived") or {}
+            pass_rate = d.get("ciso_task_pass_rate")
+            rate_str = f"{pass_rate*100:.0f}%" if isinstance(pass_rate, (int, float)) else "N/A"
+            ciso_lines.append(f"      {c['label']}: policy pass rate={rate_str}")
+        table_parts.append("\n".join(ciso_lines))
+    table = "\n\n".join(table_parts) if table_parts else "(No category data)"
 
     # -- Subfault-level TTD/TTM breakdown --
     sf_lines = []
@@ -214,14 +241,12 @@ def _build_findings_context(phase1: dict, phase2: dict) -> tuple[str, dict]:
     actual_successful_runs = meta.get("successful_runs", 0)
     actual_failed_runs = meta.get("failed_runs", 0)
 
-    # Overall detection / mitigation rates are weighted by per-fault sample
-    # sizes (since rates are inherently per-fault), but we expose ONLY the
-    # percentage to the LLM and use {successful_runs} as the denominator
-    # framing.
-    eval_total = sum(c["total_runs"] for c in cats)
-    det_rates = [c["derived"]["fault_detection_success_rate"] for c in cats]
-    mit_rates = [c["derived"]["fault_mitigation_success_rate"] for c in cats]
-    runs_per = [c["total_runs"] for c in cats]
+    # Overall detection / mitigation rates — SRE categories only (CISO has no
+    # detection/mitigation timeline; it uses ciso_task_pass_rate instead).
+    eval_total = sum(c["total_runs"] for c in sre_cats)
+    det_rates = [c["derived"]["fault_detection_success_rate"] for c in sre_cats] if timing else []
+    mit_rates = [c["derived"]["fault_mitigation_success_rate"] for c in sre_cats] if timing else []
+    runs_per = [c["total_runs"] for c in sre_cats] if timing else []
     detected_count = sum(int(r * n) for r, n in zip(det_rates, runs_per))
     mitigated_count = sum(int(r * n) for r, n in zip(mit_rates, runs_per))
     overall_det = (detected_count / eval_total * 100) if eval_total else 0
@@ -240,12 +265,22 @@ def _build_findings_context(phase1: dict, phase2: dict) -> tuple[str, dict]:
     breakdown_lines = []
     for c in cats:
         cat_distinct = c.get("distinct_runs", c["total_runs"])
-        det_pct = c["derived"]["fault_detection_success_rate"] * 100
-        mit_pct = c["derived"]["fault_mitigation_success_rate"] * 100
-        breakdown_lines.append(
-            f"  {c['label']:12s}: {cat_distinct} successful runs "
-            f"| detection={det_pct:.0f}% | mitigation={mit_pct:.0f}%"
-        )
+        if _is_ciso(c):
+            pass_rate = (c.get("derived") or {}).get("ciso_task_pass_rate")
+            rate_str = f"policy pass rate={pass_rate*100:.0f}%" if isinstance(pass_rate, (int, float)) else "policy pass rate=N/A"
+            breakdown_lines.append(
+                f"  {c['label']:12s}: {cat_distinct} successful runs "
+                f"| {rate_str} (CISO compliance — no detection/mitigation timeline)"
+            )
+        elif not allows(gate_from(c), "narrative:fault_response"):
+            breakdown_lines.append(f"  {c['label']:12s}: {cat_distinct} successful runs")
+        else:
+            det_pct = c["derived"]["fault_detection_success_rate"] * 100
+            mit_pct = c["derived"]["fault_mitigation_success_rate"] * 100
+            breakdown_lines.append(
+                f"  {c['label']:12s}: {cat_distinct} successful runs "
+                f"| detection={det_pct:.0f}% | mitigation={mit_pct:.0f}%"
+            )
     breakdown = "\n".join(breakdown_lines)
 
     failed_line = (
@@ -257,20 +292,27 @@ def _build_findings_context(phase1: dict, phase2: dict) -> tuple[str, dict]:
     # Extract raw statistical hypothesis data for LLM to use directly
     sh = phase1.get("statistical_hypothesis") or {}
     hypothesis_data = sh.get("results") or {}
+    n_dims = len((phase2.get("scorecard") or {}).get("dimensions") or []) or 7
+    timing_blocks = (
+        f"SUBFAULT-LEVEL TTD/TTM BREAKDOWN:\n{subfault_block}\n\n" if timing else ""
+    )
+    timing_totals = (
+        f"Overall detection rate:  {overall_det:.1f}% "
+        f"(across {actual_successful_runs} successful runs)\n"
+        f"Overall mitigation rate: {overall_mit:.1f}% "
+        f"(across {actual_successful_runs} successful runs)\n"
+    ) if timing else ""
     context = (
-        f"SCORECARD (7 dimensions):\n{sc_lines}\n\n"
+        f"SCORECARD ({n_dims} dimensions):\n{sc_lines}\n\n"
         f"RAW FINDINGS ({len(findings)} items from Phase 2):\n{rf_lines}\n\n"
         f"PER-CATEGORY METRICS:\n{table}\n\n"
-        f"SUBFAULT-LEVEL TTD/TTM BREAKDOWN:\n{subfault_block}\n\n"
+        f"{timing_blocks}"
         f"QUALITATIVE ASSESSMENTS:\n{quality_block}\n\n"
         f"PER-FAULT-CATEGORY BREAKDOWN:\n{breakdown}\n\n"
         f"Trace runs (folders):    {actual_total_runs} attempted, "
         f"{actual_successful_runs} successful, {actual_failed_runs} failed\n"
         f"{failed_line}"
-        f"Overall detection rate:  {overall_det:.1f}% "
-        f"(across {actual_successful_runs} successful runs)\n"
-        f"Overall mitigation rate: {overall_mit:.1f}% "
-        f"(across {actual_successful_runs} successful runs)\n"
+        f"{timing_totals}"
         f"Avg reasoning score: {avg_reasoning:.2f}/10"
     )
 

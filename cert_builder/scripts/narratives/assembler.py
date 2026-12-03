@@ -23,6 +23,11 @@ from cert_builder.scripts.narratives.fault_analysis_builder import build_fault_a
 from cert_builder.scripts.narratives.limitation_builder import build_limitations
 from cert_builder.scripts.narratives.recommendation_builder import build_recommendations
 from cert_builder.scripts.narratives.fairness_builder import build_fairness_score
+from cert_builder.scripts.narratives.llm_client import (
+    build_domain_scope_note,
+    reset_domain_scope_note,
+    set_domain_scope_note,
+)
 
 
 async def _safe_call(phase_id: str, fn, *args) -> tuple[str, dict | None, dict | None]:
@@ -62,6 +67,15 @@ class NarrativeAssembler:
         errors = []
         phase_3_tokens = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 
+        # Domains without the `timing` metric group get a scope note prepended to
+        # every Phase 3 LLM system prompt (no-op for domains with all metrics).
+        _scope_token = set_domain_scope_note(build_domain_scope_note(phase1.get("meta") or {}))
+        try:
+            return await self._run_narratives(phase1, phase2, t0, results, errors, phase_3_tokens)
+        finally:
+            reset_domain_scope_note(_scope_token)
+
+    async def _run_narratives(self, phase1, phase2, t0, results, errors, phase_3_tokens):
         # Concurrent: Calls 1-6
         outcomes = await asyncio.gather(
             _safe_call("scope_narrative", build_scope_narrative, phase1),

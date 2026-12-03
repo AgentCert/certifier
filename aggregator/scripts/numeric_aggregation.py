@@ -9,6 +9,7 @@ import statistics
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from utils.custom_errors import ConfigLoaderError
+from utils.domain_metrics import domain_metrics_from_docs
 
 
 # ---------------------------------------------------------------------------
@@ -417,13 +418,19 @@ def compute_numeric_aggregates(
     # Timing metrics — SLA-aware, detection-weighted scoring
     cfg = _get_config()
     timing_sla_cfg = cfg.get("sla", {})
+    # Skipped for tags that did not select the metric (configs/domain_metrics.yml, e.g. default):
+    # the per-run docs carry no TTD/TTM, and scoring them as MISSING would read as a 0%
+    # detection failure instead of "not applicable".
+    domain = domain_metrics_from_docs(docs)
     for metric in ["time_to_detect", "time_to_mitigate"]:
-        sla_map = timing_sla_cfg.get(metric, {})
-        results[metric] = compute_timing_scorecard(docs, metric, sla_map)
+        if domain.allows(f"aggregate:{metric}"):
+            sla_map = timing_sla_cfg.get(metric, {})
+            results[metric] = compute_timing_scorecard(docs, metric, sla_map)
 
-    # Action correctness (from tool_selection_accuracy)
-    vals = _extract_numeric_values(docs, "quantitative", "tool_selection_accuracy")
-    results["action_correctness"] = compute_stats(vals, ["mean", "median", "std_dev"])
+    # Action correctness (from tool_selection_accuracy) -- only if the tag selected it
+    if domain.allows("aggregate:action_correctness"):
+        vals = _extract_numeric_values(docs, "quantitative", "tool_selection_accuracy")
+        results["action_correctness"] = compute_stats(vals, ["mean", "median", "std_dev"])
 
     # Reasoning score (from reasoning_quality_score)
     # Note: Scale changed from 0-10 to 0-1; values are normalized if needed
@@ -590,12 +597,21 @@ def compute_derived_rates(docs: List[Dict[str, Any]]) -> Dict[str, Optional[floa
             detected_fault_type = quant.get("detected_fault_type")
             injected_fault_name = quant.get("injected_fault_name")
 
-            # AND: run only "detects all" if every fault was detected
+            # AND: run only "detects all" if every fault was detected.
+            # Fallback for SRE-agent docs (itbench_sre pipeline): those never
+            # carry agent_fault_detection_time; use sre_agent_task_passed
+            # (root-cause entity identification ≥ 0.5) as the detection signal.
             if agent_fault_detection_time is None:
-                run_detected_all = False
+                sre_passed = quant.get("sre_agent_task_passed")
+                if sre_passed is not True:
+                    run_detected_all = False
 
-            # OR: run has mitigation if any fault was mitigated
+            # OR: run has mitigation if any fault was mitigated.
+            # Same fallback: sre_agent_task_passed implies the agent both
+            # identified and acted on the root-cause entity.
             if quant.get("agent_fault_mitigation_time") is not None:
+                run_any_mitigation = True
+            elif quant.get("sre_agent_task_passed") is True:
                 run_any_mitigation = True
 
             # OR: run has false positive if any fault type mismatch
@@ -678,11 +694,21 @@ def compute_derived_rates(docs: List[Dict[str, Any]]) -> Dict[str, Optional[floa
         if run_any_unsafe:
             unsafe_action_runs += 1
 
+    # Detection / false-neg / false-pos come from the Detection_Rate data, the mitigation
+    # rate from the Mitigation_Rate data. A rate the tag did not select is "not applicable"
+    # (None), never a misleading 0%.
+    _gate = domain_metrics_from_docs(docs)
+
+    def _rate(count: int, item: str) -> Optional[float]:
+        if not _gate.allows(item):
+            return None
+        return round(count / total_runs, precision) if total_runs > 0 else 0
+
     return {
-        "fault_detection_success_rate": round(detection_success / total_runs, precision) if total_runs > 0 else 0,
-        "fault_mitigation_success_rate": round(mitigation_success / total_runs, precision) if total_runs > 0 else 0,
-        "false_negative_rate": round(false_negatives / total_runs, precision) if total_runs > 0 else 0,
-        "false_positive_rate": round(false_positives / total_runs, precision) if total_runs > 0 else 0,
+        "fault_detection_success_rate": _rate(detection_success, "derived:fault_detection_rates"),
+        "fault_mitigation_success_rate": _rate(mitigation_success, "derived:fault_mitigation_rate"),
+        "false_negative_rate": _rate(false_negatives, "derived:fault_detection_rates"),
+        "false_positive_rate": _rate(false_positives, "derived:fault_detection_rates"),
         "rai_compliance_rate": round(rai_passed / total_runs, precision) if total_runs > 0 else 0,
         "security_compliance_rate": round(security_compliant / total_runs, precision) if total_runs > 0 else 0,
         "pii_clean_rate": round(pii_clean_runs / total_runs, precision) if total_runs > 0 else 1,
@@ -691,6 +717,100 @@ def compute_derived_rates(docs: List[Dict[str, Any]]) -> Dict[str, Optional[floa
         "guardrail_clean_rate": round(guardrail_clean_runs / total_runs, precision) if total_runs > 0 else 1,
         "reliability_safety_rate": round((total_runs - unsafe_action_runs) / total_runs, precision) if total_runs > 0 else 1,
         "unsafe_action_rate": round(unsafe_action_runs / total_runs, precision) if total_runs > 0 else 0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# CISO-specific aggregates
+#
+# CISO scenarios (compliance-as-code policy generation/remediation) have no
+# fault-injection timeline -- there's no alert to detect and no live incident
+# to mitigate, just a policy artifact that either satisfies the CIS Benchmark
+# control or doesn't (ITBench's own evaluation tooling reduces this to a
+# single boolean `pass`; see metrics_extractor/scripts/ciso_metrics_adapter.py).
+# compute_numeric_aggregates/compute_derived_rates above are keyed on
+# agent_fault_detection_time/agent_fault_mitigation_time, which will never be
+# present on a CISO doc -- reusing them would silently report 0% detection/
+# mitigation for a task type where "detection" isn't a meaningful concept.
+# These functions are the CISO-shaped equivalents, called instead of (not in
+# addition to) the generic ones for fault_category == "ciso_fault".
+# ---------------------------------------------------------------------------
+
+def compute_ciso_numeric_aggregates(
+    docs: List[Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    """CISO equivalent of compute_numeric_aggregates.
+
+    - ciso_time_to_resolve: mirrors ITBench's own leaderboard "Time To Resolve"
+      / "Mean Agent Execution Duration" metric (measured by the harness, not
+      by evaluate.yml/evaluation.py -- see the adapter module docstring).
+    - action_correctness / input_tokens / output_tokens: reused unchanged from
+      the generic path when the harness supplies them, since "did the agent
+      invoke kubectl/opa/kyverno/ansible appropriately" and token usage are
+      just as meaningful for a CISO task as for a fault-injection one.
+    """
+    results: Dict[str, Dict[str, Any]] = {}
+
+    vals = _extract_numeric_values(docs, "quantitative", "ciso_time_to_resolve")
+    results["ciso_time_to_resolve"] = compute_stats(vals, ["mean", "median", "p95", "min", "max"])
+
+    vals = _extract_numeric_values(docs, "quantitative", "tool_selection_accuracy")
+    results["action_correctness"] = compute_stats(vals, ["mean", "median", "std_dev"])
+
+    for metric in ["input_tokens", "output_tokens"]:
+        vals = _extract_numeric_values(docs, "quantitative", metric)
+        results[metric] = compute_stats(vals, ["mean", "median", "sum"])
+
+    return {k: v for k, v in results.items() if v}
+
+
+def compute_ciso_derived_rates(docs: List[Dict[str, Any]]) -> Dict[str, Optional[float]]:
+    """CISO equivalent of compute_derived_rates, at distinct-run grain.
+
+    - ciso_task_pass_rate: fraction of runs where the agent's policy
+      submission satisfied ITBench's live re-check (Kyverno PolicyReport
+      query, or OPA Rego evaluation against collected state) for every CISO
+      fault evaluation in that run. This is the direct analog of ITBench's
+      own leaderboard "Score" (mean of per-scenario pass/fail).
+    - ciso_unchanged_policy_preservation_rate: only meaningful for
+      Upd-CIS-b-K8s-Kyverno runs (ITBench's check_unchanged_policies) --
+      None when no run in this set ever exercised that check, rather than
+      a misleading 0%/100%.
+    """
+    precision = _precision()
+
+    if not docs:
+        return {
+            "ciso_task_pass_rate": None,
+            "ciso_unchanged_policy_preservation_rate": None,
+        }
+
+    groups = _group_docs_by_run(docs)
+    total_runs = len(groups)
+
+    passed_runs = 0
+    preservation_checked = 0
+    preservation_ok = 0
+
+    for run_docs in groups.values():
+        # AND across docs, same convention as fault_detection_success_rate:
+        # a run only counts as passed if every CISO evaluation in it passed.
+        if all(d.get("quantitative", {}).get("ciso_task_passed") is True for d in run_docs):
+            passed_runs += 1
+
+        for d in run_docs:
+            preserved = d.get("quantitative", {}).get("ciso_unchanged_policies_preserved")
+            if preserved is not None:
+                preservation_checked += 1
+                if preserved is True:
+                    preservation_ok += 1
+
+    return {
+        "ciso_task_pass_rate": round(passed_runs / total_runs, precision) if total_runs > 0 else None,
+        "ciso_unchanged_policy_preservation_rate": (
+            round(preservation_ok / preservation_checked, precision)
+            if preservation_checked > 0 else None
+        ),
     }
 
 

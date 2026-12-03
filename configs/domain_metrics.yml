@@ -1,0 +1,90 @@
+# =============================================================================
+# Agent tag → certificate metrics   (THE single gate for quantitative metrics)
+#
+# The agent's chart sets  agent.domainTag  (e.g. "sre"); the sidecar stamps it on every
+# LLM call, so it is in the Langfuse trace the certifier reads.
+#
+# Here, each tag lists the metrics its certificate should show. Extraction, aggregation and
+# the certificate all follow from that one list through the same gate: whatever a tag does
+# not list is not extracted, not aggregated and not shown.
+#
+# ── ONBOARDING A NEW AGENT ───────────────────────────────────────────────────
+#   1. Agent chart (agent-charts/charts/<agent>/values.yaml):   agent.domainTag: "<tag>"
+#   2. Here, under `domains:`, add the tag and list its metrics:
+#        bank: [Detection_Rate, Action_Correctness, Quality, RAI, Privacy]
+#   3. Redeploy (./scripts/setup.sh --restart).
+#
+# A run with no domainTag in its trace (or a tag not defined below) is certified with the `default`
+# tag: qualitative metrics only. A metric name that is not recognised inside a tag's list is an
+# error, so a typo can never silently drop a metric.
+# =============================================================================
+
+version: 4
+
+# The tag used when a run has no domain tag (or an unknown one): see `domains.default` below.
+default_domain: default
+
+# ── Selectable metrics: the quantitative metrics a tag opts into ─────────────
+# name → the extracted data it needs. A tag that does not list a metric does not get that
+# data extracted at all, nor anything in the certificate built from it.
+selectable_metrics:
+  Detection_Rate:     [detection_success, agent_fault_detection_time, time_to_detect, fault_injection_time]
+  Mitigation_Rate:    [agent_fault_mitigation_time, time_to_mitigate, fault_injection_time]
+  Action_Correctness: [tool_selection_accuracy]
+
+# ── Always on: accepted in any tag's list, but they cannot be switched off ───
+# (qualitative metrics, and the RAI / privacy checks that feed the RAI hard gate; token and
+#  tool-call data is always collected too)
+always_on_metrics:
+  - Quality                # reasoning quality + hallucination control (LLM judges)
+  - Reasoning_Quality
+  - Hallucination_Ctrl
+  - RAI                    # Safety (RAI)
+  - Safety
+  - Privacy                # Privacy & Security
+  - Security
+  - Resource_Utilization   # tokens / steps
+
+# ── Tag → metrics ────────────────────────────────────────────────────────────
+domains:
+  default: # no domainTag: qualitative / RAI / privacy only — no quantitative metric is selected
+    - Quality
+    - RAI
+    - Privacy
+  sre:     # sre-agent, sre-agent-crewai, sre-agent-comprehensive, flash-agent: every metric
+    - Detection_Rate
+    - Mitigation_Rate
+    - Action_Correctness
+    - Quality
+    - RAI
+    - Privacy
+
+# ── What each certificate item needs ─────────────────────────────────────────
+# An item is built only if ALL the listed data is enabled for the tag. Items not listed are
+# always built. Maintained alongside the builders, not per agent.
+artifacts:
+  # aggregation
+  "aggregate:time_to_detect":   [time_to_detect]
+  "aggregate:time_to_mitigate": [time_to_mitigate]
+  "aggregate:action_correctness": [tool_selection_accuracy]
+  "derived:fault_detection_rates": [detection_success]        # detection rate, false-neg, false-pos
+  "derived:fault_mitigation_rate": [agent_fault_mitigation_time]
+  # certificate: scorecard radar
+  "dimension:Detection Rate":     [detection_success]
+  "dimension:Mitigation Rate":    [agent_fault_mitigation_time]
+  "dimension:Action Correctness": [tool_selection_accuracy]
+  # certificate: tables
+  "table:ttd_category_stats": [time_to_detect]
+  "table:ttd_stats":          [time_to_detect]
+  "table:ttm_category_stats": [time_to_mitigate]
+  "table:ttm_stats":          [time_to_mitigate]
+  "table:detection_rates":    [detection_success, agent_fault_mitigation_time]   # shows both rates
+  "table:action_correctness": [tool_selection_accuracy]
+  # certificate: charts
+  "chart:ttd_bar":   [time_to_detect]
+  "chart:ttm_bar":   [time_to_mitigate]
+  "chart:rates_bar": [detection_success, agent_fault_mitigation_time]            # shows both rates
+  # certificate: sections / findings / narrative context
+  "section:detection_response": [detection_success, agent_fault_mitigation_time] # rates + TTD + TTM
+  "findings:fault_response":    [detection_success, agent_fault_mitigation_time]
+  "narrative:fault_response":   [detection_success, agent_fault_mitigation_time]

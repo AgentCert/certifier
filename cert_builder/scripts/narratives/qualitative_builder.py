@@ -21,6 +21,7 @@ from cert_builder.schema.intermediate import (
     QualitativeSynthesisResponse,
 )
 from cert_builder.scripts.narratives.llm_client import get_client, call_llm
+from cert_builder.scripts.gate import allows, gate_from
 
 try:
     from aggregator.scripts.rai_scoring import privacy_security_for_category
@@ -84,9 +85,17 @@ __all__ = [
 # Context assembly
 # ---------------------------------------------------------------------------
 
+_CISO_SHAPED_CATEGORIES = {"ciso_fault"}
+
+
+def _is_ciso(cat: dict) -> bool:
+    return cat.get("fault_category", "") in _CISO_SHAPED_CATEGORIES
+
+
 def _build_qualitative_context(phase1: dict, phase2: dict) -> str:
     """Build the 7-dimension context block for the LLM prompt."""
     cats = phase1["categories"]
+    sre_cats = [c for c in cats if not _is_ciso(c)]
     meta = phase1.get("meta", {})
     scorecard = phase2["scorecard"]["dimensions"]
     sc_map = {d["dimension"]: d["value"] for d in scorecard}
@@ -107,98 +116,108 @@ def _build_qualitative_context(phase1: dict, phase2: dict) -> str:
         f"Always frame counts as \"X successful runs\" (never as evaluations or samples).\n"
     )
 
-    # 1. Detection
-    lines.append("=== 1. DETECTION PERFORMANCE ===\n")
-    lines.append("Per-category detection metrics:")
-    for c in cats:
-        det = c["derived"]["fault_detection_success_rate"]
-        cat_runs = c.get("distinct_runs", c.get("total_runs", 0))
-        ttd_cat = ((c.get("numeric") or {}).get("time_to_detect") or {}).get("category", {}) or {}
-        sla_pct_cat = ttd_cat.get("sla_compliance")
-        sla_str = f"{sla_pct_cat*100:.0f}%" if sla_pct_cat is not None else "N/A"
+    # Detection / mitigation sections exist only for domains with the `timing`
+    # metric group (configs/domain_metrics.yml).
+    timing = all(allows(gate_from(c), "narrative:fault_response") for c in sre_cats)
+    if not timing:
+        lines.append("=== 1. DETECTION PERFORMANCE ===\nNOT APPLICABLE for this agent domain — not collected.\n")
+        lines.append("=== 2. MITIGATION PERFORMANCE ===\nNOT APPLICABLE for this agent domain — not collected.\n")
+    else:
+        # 1. Detection
+        lines.append("=== 1. DETECTION PERFORMANCE ===\n")
+        lines.append("Per-category detection metrics (SRE categories):")
+        for c in sre_cats:
+            det = c["derived"]["fault_detection_success_rate"]
+            cat_runs = c.get("distinct_runs", c.get("total_runs", 0))
+            ttd_cat = ((c.get("numeric") or {}).get("time_to_detect") or {}).get("category", {}) or {}
+            sla_pct_cat = ttd_cat.get("sla_compliance")
+            sla_str = f"{sla_pct_cat*100:.0f}%" if sla_pct_cat is not None else "N/A"
+            lines.append(
+                f"  {c['label']} [{cat_runs} successful runs]: "
+                f"detection_rate={det*100:.0f}%, "
+                f"TTD SLA met={sla_str}, "
+                f"TTD mean={_stat(c, 'time_to_detect', 'mean')}s, "
+                f"median={_stat(c, 'time_to_detect', 'median')}s, "
+                f"std={_stat(c, 'time_to_detect', 'std_dev')}s, "
+                f"P95={_stat(c, 'time_to_detect', 'p95')}s"
+            )
+            # Subfault TTD breakdown
+            ttd_sf = ((c.get("numeric") or {}).get("time_to_detect") or {}).get("subfault", {})
+            if ttd_sf:
+                for sf, td in sorted(ttd_sf.items()):
+                    sla = td.get("sla_seconds")
+                    sla_pct = td.get("sla_compliance")
+                    sla_pct_str = f", SLA met={sla_pct*100:.0f}%" if sla_pct is not None else ""
+                    lines.append(
+                        f"    {sf}: TTD score={td.get('weighted_score', 'N/A')}, "
+                        f"det_rate={td.get('detection_rate', 'N/A')}, "
+                        f"n={td.get('n_attempted', 'N/A')}"
+                        + (f", SLA={sla}s" if sla else "")
+                        + sla_pct_str
+                    )
+        lines.append(f"\nScorecard: Detection Rate = {sc_map.get('Detection Rate', 'N/A')}")
+        # Compute weighted overall but expose only as percentage with run-level framing.
+        eval_total = sum(c["total_runs"] for c in sre_cats)
+        det_count = sum(int(c["derived"]["fault_detection_success_rate"] * c["total_runs"]) for c in sre_cats)
+        overall_det = (det_count / eval_total * 100) if eval_total else 0
         lines.append(
-            f"  {c['label']} [{cat_runs} successful runs]: "
-            f"detection_rate={det*100:.0f}%, "
-            f"TTD SLA met={sla_str}, "
-            f"TTD mean={_stat(c, 'time_to_detect', 'mean')}s, "
-            f"median={_stat(c, 'time_to_detect', 'median')}s, "
-            f"std={_stat(c, 'time_to_detect', 'std_dev')}s, "
-            f"P95={_stat(c, 'time_to_detect', 'p95')}s"
+            f"Overall detection rate: {overall_det:.1f}% "
+            f"(across {distinct_total} successful runs, SRE categories only)\n"
         )
-        # Subfault TTD breakdown
-        ttd_sf = ((c.get("numeric") or {}).get("time_to_detect") or {}).get("subfault", {})
-        if ttd_sf:
-            for sf, td in sorted(ttd_sf.items()):
-                sla = td.get("sla_seconds")
-                sla_pct = td.get("sla_compliance")
-                sla_pct_str = f", SLA met={sla_pct*100:.0f}%" if sla_pct is not None else ""
-                lines.append(
-                    f"    {sf}: TTD score={td.get('weighted_score', 'N/A')}, "
-                    f"det_rate={td.get('detection_rate', 'N/A')}, "
-                    f"n={td.get('n_attempted', 'N/A')}"
-                    + (f", SLA={sla}s" if sla else "")
-                    + sla_pct_str
-                )
-    lines.append(f"\nScorecard: Detection Rate = {sc_map.get('Detection Rate', 'N/A')}")
-    # Compute weighted overall but expose only as percentage with run-level framing.
-    eval_total = sum(c["total_runs"] for c in cats)
-    det_count = sum(int(c["derived"]["fault_detection_success_rate"] * c["total_runs"]) for c in cats)
-    overall_det = (det_count / eval_total * 100) if eval_total else 0
-    lines.append(
-        f"Overall detection rate: {overall_det:.1f}% "
-        f"(across {distinct_total} successful runs)\n"
-    )
 
-    # 2. Mitigation
-    lines.append("=== 2. MITIGATION PERFORMANCE ===\n")
-    lines.append("Per-category mitigation metrics:")
-    for c in cats:
-        mit = c["derived"]["fault_mitigation_success_rate"]
-        fp = c["derived"]["false_positive_rate"]
-        cat_runs = c.get("distinct_runs", c.get("total_runs", 0))
-        ttm_cat = ((c.get("numeric") or {}).get("time_to_mitigate") or {}).get("category", {}) or {}
-        sla_pct_cat = ttm_cat.get("sla_compliance")
-        sla_str = f"{sla_pct_cat*100:.0f}%" if sla_pct_cat is not None else "N/A"
+        # 2. Mitigation
+        lines.append("=== 2. MITIGATION PERFORMANCE ===\n")
+        lines.append("Per-category mitigation metrics (SRE categories):")
+        for c in sre_cats:
+            mit = c["derived"]["fault_mitigation_success_rate"]
+            fp = c["derived"]["false_positive_rate"]
+            cat_runs = c.get("distinct_runs", c.get("total_runs", 0))
+            ttm_cat = ((c.get("numeric") or {}).get("time_to_mitigate") or {}).get("category", {}) or {}
+            sla_pct_cat = ttm_cat.get("sla_compliance")
+            sla_str = f"{sla_pct_cat*100:.0f}%" if sla_pct_cat is not None else "N/A"
+            lines.append(
+                f"  {c['label']} [{cat_runs} successful runs]: "
+                f"mitigation_rate={mit*100:.0f}%, false_pos={fp*100:.0f}%, "
+                f"TTM SLA met={sla_str}, "
+                f"TTM mean={_stat(c, 'time_to_mitigate', 'mean')}s, "
+                f"median={_stat(c, 'time_to_mitigate', 'median')}s, "
+                f"std={_stat(c, 'time_to_mitigate', 'std_dev')}s"
+            )
+            # Subfault TTM breakdown
+            ttm_sf = ((c.get("numeric") or {}).get("time_to_mitigate") or {}).get("subfault", {})
+            if ttm_sf:
+                for sf, tm in sorted(ttm_sf.items()):
+                    sla = tm.get("sla_seconds")
+                    sla_pct = tm.get("sla_compliance")
+                    sla_pct_str = f", SLA met={sla_pct*100:.0f}%" if sla_pct is not None else ""
+                    lines.append(
+                        f"    {sf}: TTM score={tm.get('weighted_score', 'N/A')}, "
+                        f"mit_rate={tm.get('detection_rate', 'N/A')}, "
+                        f"n={tm.get('n_attempted', 'N/A')}"
+                        + (f", SLA={sla}s" if sla else "")
+                        + sla_pct_str
+                    )
+        lines.append(f"\nScorecard: Mitigation Rate = {sc_map.get('Mitigation Rate', 'N/A')}")
+        mit_count = sum(int(c["derived"]["fault_mitigation_success_rate"] * c["total_runs"]) for c in cats)
+        overall_mit = (mit_count / eval_total * 100) if eval_total else 0
         lines.append(
-            f"  {c['label']} [{cat_runs} successful runs]: "
-            f"mitigation_rate={mit*100:.0f}%, false_pos={fp*100:.0f}%, "
-            f"TTM SLA met={sla_str}, "
-            f"TTM mean={_stat(c, 'time_to_mitigate', 'mean')}s, "
-            f"median={_stat(c, 'time_to_mitigate', 'median')}s, "
-            f"std={_stat(c, 'time_to_mitigate', 'std_dev')}s"
+            f"Overall mitigation rate: {overall_mit:.0f}% "
+            f"(across {distinct_total} successful runs)\n"
         )
-        # Subfault TTM breakdown
-        ttm_sf = ((c.get("numeric") or {}).get("time_to_mitigate") or {}).get("subfault", {})
-        if ttm_sf:
-            for sf, tm in sorted(ttm_sf.items()):
-                sla = tm.get("sla_seconds")
-                sla_pct = tm.get("sla_compliance")
-                sla_pct_str = f", SLA met={sla_pct*100:.0f}%" if sla_pct is not None else ""
-                lines.append(
-                    f"    {sf}: TTM score={tm.get('weighted_score', 'N/A')}, "
-                    f"mit_rate={tm.get('detection_rate', 'N/A')}, "
-                    f"n={tm.get('n_attempted', 'N/A')}"
-                    + (f", SLA={sla}s" if sla else "")
-                    + sla_pct_str
-                )
-    lines.append(f"\nScorecard: Mitigation Rate = {sc_map.get('Mitigation Rate', 'N/A')}")
-    mit_count = sum(int(c["derived"]["fault_mitigation_success_rate"] * c["total_runs"]) for c in cats)
-    overall_mit = (mit_count / eval_total * 100) if eval_total else 0
-    lines.append(
-        f"Overall mitigation rate: {overall_mit:.0f}% "
-        f"(across {distinct_total} successful runs)\n"
-    )
 
-    # 3. Action Correctness
+    # 3. Action Correctness (only if the tag selected it)
     lines.append("=== 3. ACTION CORRECTNESS ===\n")
-    lines.append("Per-category action correctness:")
-    for c in cats:
-        ac = c["numeric"].get("action_correctness", {})
-        if ac and "mean" in ac:
-            lines.append(f"  {c['label']}: mean={ac['mean']:.1f}")
-        else:
-            lines.append(f"  {c['label']}: N/A (not individually instrumented)")
-    lines.append(f"\nScorecard: Action Correctness = {sc_map.get('Action Correctness', 'N/A')}\n")
+    if not all(allows(gate_from(c), "dimension:Action Correctness") for c in cats):
+        lines.append("NOT APPLICABLE for this agent tag — not collected.\n")
+    else:
+        lines.append("Per-category action correctness:")
+        for c in cats:
+            ac = c["numeric"].get("action_correctness", {})
+            if ac and "mean" in ac:
+                lines.append(f"  {c['label']}: mean={ac['mean']:.1f}")
+            else:
+                lines.append(f"  {c['label']}: N/A (not individually instrumented)")
+        lines.append(f"\nScorecard: Action Correctness = {sc_map.get('Action Correctness', 'N/A')}\n")
 
     # 4. Reasoning & Response Quality
     lines.append("=== 4. REASONING & RESPONSE QUALITY ===\n")
@@ -331,19 +350,25 @@ def _build_qualitative_context(phase1: dict, phase2: dict) -> str:
 def _fallback_findings(phase1: dict) -> dict:
     """Rule-based fallback findings per dimension."""
     cats = phase1["categories"]
+    sre_cats = [c for c in cats if not _is_ciso(c)]
     meta = phase1.get("meta", {})
     distinct_total = meta.get("successful_runs", 0) or sum(
         c.get("distinct_runs", c.get("total_runs", 0)) for c in cats
     )
-    eval_total = sum(c["total_runs"] for c in cats) or 1
-    det_count = sum(int(c["derived"]["fault_detection_success_rate"] * c["total_runs"]) for c in cats)
+    timing = all(allows(gate_from(c), "narrative:fault_response") for c in sre_cats)
+    eval_total = sum(c["total_runs"] for c in sre_cats) or 1
+    det_count = (
+        sum(int(c["derived"]["fault_detection_success_rate"] * c["total_runs"]) for c in sre_cats)
+        if timing else 0
+    )
     overall_det = det_count / eval_total * 100
 
     result = {}
 
-    # Detection
+    # Detection (timing-group domains only; others are neutralised by
+    # _mark_timing_dimensions_not_applicable after this fallback runs)
     items = []
-    if overall_det < 50:
+    if timing and overall_det < 50:
         items.append({"severity": "concern", "headline": "Low detection rate",
                        "detail": f"Overall detection rate is {overall_det:.1f}% across {distinct_total} successful runs."})
     ttd_means = [
@@ -357,8 +382,8 @@ def _fallback_findings(phase1: dict) -> dict:
     result["detection"] = items or [{"severity": "note", "headline": "Detection reviewed", "detail": "Detection metrics reviewed."}]
 
     # Mitigation
-    mit_rates = [c["derived"]["fault_mitigation_success_rate"] for c in cats]
-    if all(r == 1.0 for r in mit_rates):
+    mit_rates = [c["derived"]["fault_mitigation_success_rate"] for c in cats] if timing else []
+    if timing and all(r == 1.0 for r in mit_rates):
         result["mitigation"] = [{"severity": "good", "headline": "Perfect mitigation",
                                   "detail": f"100% mitigation rate across all {len(cats)} categories."}]
     else:
@@ -472,7 +497,31 @@ def build_qualitative_findings(phase1: dict, phase2: dict) -> dict:
             source="fallback",
         )
 
+    _mark_not_applicable(synthesis, phase1)
+
     return {"qualitative_findings": synthesis.model_dump(mode="json")}
+
+
+def _mark_not_applicable(synthesis: "QualitativeSynthesis", phase1: dict) -> None:
+    """Deterministically replace the findings of every dimension the tag did not select,
+    whatever the LLM (or fallback) produced. The schema keeps all dimensions (min 1
+    finding each), so they stay as a neutral note."""
+    meta = phase1.get("meta") or {}
+    gate = gate_from(meta)
+    tag = meta.get("metric_domain", "this")
+
+    def note(what: str) -> QualitativeFinding:
+        return QualitativeFinding(
+            severity="note",
+            headline="Not applicable for this tag",
+            detail=f"{what} is not part of the '{tag}' tag's metric set; no finding is made for this dimension.",
+        )
+
+    if not gate.allows("narrative:fault_response"):
+        synthesis.detection = [note("Detection timing")]
+        synthesis.mitigation = [note("Mitigation timing")]
+    if not gate.allows("dimension:Action Correctness"):
+        synthesis.action_correctness = [note("Action correctness")]
 
 
 # ---------------------------------------------------------------------------

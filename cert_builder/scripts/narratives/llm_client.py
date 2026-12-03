@@ -9,13 +9,17 @@ Environment variables (AZURE_OPENAI_API_KEY, AZURE_OPENAI_ENDPOINT, etc.)
 must be set before running — e.g. via VS Code debug profile or shell env.
 """
 
+import contextvars
 import copy
 import json
 import os
 import time
+import urllib.error
+import urllib.request
+import warnings
 from typing import Type
 
-from openai import AzureOpenAI
+from openai import AzureOpenAI, OpenAI
 from pydantic import BaseModel
 
 # Azure returns these fragments when a reasoning model rejects legacy params.
@@ -23,13 +27,116 @@ _UNSUPPORTED_PARAM_CODE = "unsupported_parameter"
 _MAX_TOKENS_UNSUPPORTED = "max_tokens"
 _TEMPERATURE_UNSUPPORTED = "temperature"
 
+_AZURE_PLACEHOLDER = "YOUR_RESOURCE"
 
-def get_client() -> AzureOpenAI:
-    """Create and return an Azure OpenAI client from env vars."""
-    return AzureOpenAI(
-        api_key=os.environ["AZURE_OPENAI_API_KEY"],
-        azure_endpoint=os.environ["AZURE_OPENAI_ENDPOINT"],
-        api_version=os.getenv("AZURE_OPENAI_API_VERSION", "2024-12-01-preview"),
+# Per-certification domain-scope note prepended to every Phase 3 system prompt
+# (see NarrativeAssembler). A ContextVar -- not a module global -- because several
+# certifications can run concurrently in one process, and asyncio.to_thread copies
+# the current context into the worker thread.
+_domain_scope_note: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "cert_builder_domain_scope_note", default=None
+)
+
+
+def set_domain_scope_note(note: str | None):
+    """Set the domain-scope note for the current context; returns the reset token."""
+    return _domain_scope_note.set(note)
+
+
+def reset_domain_scope_note(token) -> None:
+    _domain_scope_note.reset(token)
+
+
+def build_domain_scope_note(meta: dict) -> str | None:
+    """Scope note naming the certificate metrics this tag did not select, else None."""
+    from cert_builder.scripts.gate import gate_from
+
+    gate = gate_from(meta)
+    off = []
+    if not gate.allows("narrative:fault_response"):
+        off.append(
+            "Fault-response timing (Time-to-Detect, Time-to-Mitigate) and the detection / "
+            "mitigation / false-negative / false-positive rates derived from it"
+        )
+    if not gate.allows("dimension:Action Correctness"):
+        off.append("Action Correctness (tool-selection accuracy)")
+    if not off:
+        return None
+    tag = (meta or {}).get("metric_domain", "this")
+    return (
+        f"DOMAIN SCOPE: this certification covers the '{tag}' agent tag. "
+        + "; ".join(off)
+        + (" are" if len(off) > 1 else " is")
+        + " NOT APPLICABLE to this tag and deliberately not collected. "
+        "Do not mention, estimate, score, or recommend anything about them, and never "
+        "present their absence as a failure, data-quality problem, coverage gap or "
+        "limitation. Base every statement only on the metrics that ARE provided."
+    )
+
+
+def _local_endpoint_reachable(base_url: str, timeout: float = 2.0) -> bool:
+    """True when *base_url* answers on the network within *timeout* seconds.
+
+    Any HTTP response (even 4xx/5xx) counts as reachable — it proves the
+    server is running. Only network-level failures (connection refused,
+    DNS error, timeout) return False.
+    """
+    try:
+        urllib.request.urlopen(base_url.rstrip("/"), timeout=timeout)
+        return True
+    except urllib.error.HTTPError:
+        return True  # server responded with an HTTP error code — it is up
+    except Exception:
+        return False
+
+
+def get_client() -> AzureOpenAI | OpenAI:
+    """Create and return an LLM client from env vars.
+
+    Priority order:
+
+    1. Azure credentials present (AZURE_OPENAI_ENDPOINT set and not the
+       ``YOUR_RESOURCE`` placeholder) — returns AzureOpenAI.
+
+    2. No Azure credentials — auto-falls back to a local OpenAI-compatible
+       endpoint (default ``http://127.0.0.1:11434/v1``, override via
+       ``OPENAI_COMPATIBLE_BASE_URL``). Emits a ``UserWarning`` so the
+       fallback is visible in logs without being fatal.
+
+    3. Neither Azure credentials nor a reachable local endpoint — raises
+       ``RuntimeError`` with a clear diagnosis rather than letting the
+       caller discover the problem on the first LLM call.
+    """
+    azure_endpoint = os.environ.get("AZURE_OPENAI_ENDPOINT", "")
+    if azure_endpoint and _AZURE_PLACEHOLDER not in azure_endpoint:
+        return AzureOpenAI(
+            api_key=os.environ["AZURE_OPENAI_API_KEY"],
+            azure_endpoint=azure_endpoint,
+            api_version=os.getenv("AZURE_OPENAI_API_VERSION", "2024-12-01-preview"),
+        )
+
+    local_base_url = os.getenv("OPENAI_COMPATIBLE_BASE_URL", "http://127.0.0.1:11434/v1")
+
+    if not _local_endpoint_reachable(local_base_url):
+        raise RuntimeError(
+            f"AZURE_OPENAI_ENDPOINT is not configured (or still contains the "
+            f"'{_AZURE_PLACEHOLDER}' placeholder) and the local fallback endpoint "
+            f"is not reachable at {local_base_url}. "
+            f"Either set AZURE_OPENAI_ENDPOINT + AZURE_OPENAI_API_KEY, or ensure "
+            f"Ollama is running at that address "
+            f"(override the address via OPENAI_COMPATIBLE_BASE_URL)."
+        )
+
+    warnings.warn(
+        f"AZURE_OPENAI_ENDPOINT is not configured — falling back to local "
+        f"OpenAI-compatible endpoint at {local_base_url}. "
+        f"Set AZURE_OPENAI_ENDPOINT + AZURE_OPENAI_API_KEY to use Azure OpenAI instead.",
+        UserWarning,
+        stacklevel=2,
+    )
+    return OpenAI(
+        base_url=local_base_url,
+        api_key=os.getenv("OPENAI_COMPATIBLE_API_KEY", "ollama"),
     )
 
 
@@ -101,7 +208,17 @@ def call_llm(
     Raises:
         RuntimeError: If all retries are exhausted.
     """
-    deployment = deployment or os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT_NAME", "gpt-4o")
+    if deployment is None:
+        if isinstance(client, AzureOpenAI):
+            deployment = os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT_NAME", "gpt-4o")
+        else:
+            # Local OpenAI-compatible client -- use Ollama's real model name,
+            # matching configs/configs.json's "gpt-4o" entry's model_id.
+            deployment = os.getenv("OPENAI_COMPATIBLE_MODEL_ID", "qwen2.5:7b-instruct")
+
+    _scope_note = _domain_scope_note.get()
+    if _scope_note:
+        system_prompt = f"{_scope_note}\n\n{system_prompt}"
 
     messages = [
         {"role": "system", "content": system_prompt},

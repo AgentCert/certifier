@@ -10,6 +10,7 @@ import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from utils.custom_errors import MetricsExtractorError
+from utils.domain_metrics import DomainMetrics
 
 try:
     from utils.setup_logging import logger
@@ -223,6 +224,7 @@ class QuantitativeAggregator:
         span_times: Optional[Dict[str, Optional[str]]],
         bucket_metadata: Optional[Dict[str, Any]] = None,
         validated_bucket_timestamps: Optional[Dict[str, Optional[str]]] = None,
+        domain_metrics: Optional[DomainMetrics] = None,
     ) -> Dict[str, Any]:
         """
         Aggregate all numeric quantitative fields in code. No LLM math.
@@ -237,10 +239,21 @@ class QuantitativeAggregator:
             span_times: Detection/mitigation timestamps identified by LLM from spans.
             bucket_metadata: Optional bucket metadata (only agent/run identifiers used).
             validated_bucket_timestamps: Ignored — retained for API compatibility.
+            domain_metrics: Optional gate (configs/domain_metrics.yml). Fields the
+                tag did not select are not produced: no
+                detection/mitigation timestamps, TTD/TTM or detection_success
+                are produced unless the tag selected them. ``None`` = everything.
 
         Returns:
             Dict with all aggregated quantitative values.
         """
+        # Which data the tag selected (the gate). No gate = everything, as before tags existed.
+        def on(field_name: str) -> bool:
+            return domain_metrics is None or domain_metrics.is_enabled(field_name)
+
+        inject_on = on("fault_injection_time")
+        detect_on = on("agent_fault_detection_time")
+        mitigate_on = on("agent_fault_mitigation_time")
         try:
             aggregated: Dict[str, Any] = {}
 
@@ -248,21 +261,25 @@ class QuantitativeAggregator:
             bucket_fields = self.extract_from_bucket_metadata(bucket_metadata)
             aggregated.update(bucket_fields)
 
-            # Detection/mitigation times come exclusively from LLM span identification
-            llm_detected = (span_times or {}).get("agent_fault_detection_time")
-            llm_mitigated = (span_times or {}).get("agent_fault_mitigation_time")
-
-            if llm_detected:
-                aggregated["agent_fault_detection_time"] = llm_detected
-                logger.info("LLM-identified detection time from spans: %s", llm_detected)
-
-            aggregated["detection_success"] = (
-                1 if aggregated.get("agent_fault_detection_time") else 0
-            )
-
-            if llm_mitigated:
-                aggregated["agent_fault_mitigation_time"] = llm_mitigated
-                logger.info("LLM-identified mitigation time from spans: %s", llm_mitigated)
+            # Detection/mitigation times come exclusively from LLM span identification;
+            # each is produced only if the tag selected the matching metric.
+            if detect_on:
+                llm_detected = (span_times or {}).get("agent_fault_detection_time")
+                if llm_detected:
+                    aggregated["agent_fault_detection_time"] = llm_detected
+                    logger.info("LLM-identified detection time from spans: %s", llm_detected)
+                aggregated["detection_success"] = (
+                    1 if aggregated.get("agent_fault_detection_time") else 0
+                )
+            if mitigate_on:
+                llm_mitigated = (span_times or {}).get("agent_fault_mitigation_time")
+                if llm_mitigated:
+                    aggregated["agent_fault_mitigation_time"] = llm_mitigated
+                    logger.info("LLM-identified mitigation time from spans: %s", llm_mitigated)
+            if not inject_on:
+                # Bucket metadata always carries injection_timestamp; drop it when no
+                # timing metric needs it.
+                aggregated.pop("fault_injection_time", None)
 
             # First non-null text/timestamp selections from LLM batch output (fallback)
             first_non_null_fields = ["experiment_id", "run_id"]
@@ -272,9 +289,9 @@ class QuantitativeAggregator:
                 "detected_fault_type",
                 "fault_target_service",
                 "fault_namespace",
-                "fault_injection_time",
-                "agent_fault_detection_time",
-                "agent_fault_mitigation_time",
+                *(["fault_injection_time"] if inject_on else []),
+                *(["agent_fault_detection_time"] if detect_on else []),
+                *(["agent_fault_mitigation_time"] if mitigate_on else []),
             ]:
                 if fname not in aggregated:
                     first_non_null_fields.append(fname)
@@ -383,6 +400,8 @@ class QuantitativeAggregator:
                 ),
             }
             for ratio_field, (num_field, den_field, as_percentage) in ratio_configs.items():
+                if not on(ratio_field):
+                    continue
                 total_num = 0
                 total_den = 0
                 found = False
@@ -410,7 +429,7 @@ class QuantitativeAggregator:
             fdt = aggregated.get("agent_fault_detection_time")
             fmt = aggregated.get("agent_fault_mitigation_time")
 
-            if fit and fdt:
+            if on("time_to_detect") and fit and fdt:
                 dt_inject = self._parse_timestamp(str(fit))
                 dt_detect = self._parse_timestamp(str(fdt))
                 if dt_inject and dt_detect:
@@ -425,7 +444,7 @@ class QuantitativeAggregator:
                         )
                     aggregated["time_to_detect"] = ttd
 
-            if fit and fmt:
+            if on("time_to_mitigate") and fit and fmt:
                 dt_inject = self._parse_timestamp(str(fit))
                 dt_mitigate = self._parse_timestamp(str(fmt))
                 if dt_inject and dt_mitigate:
